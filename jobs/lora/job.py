@@ -299,12 +299,19 @@ SHORT_PROMPT = PROMPT
 
 
 def load_vision_tokenizer(model_dir, device):
-    """Only Apertus's vision tokenizer (0.9 GB, fp32) plus the config, without the 8B language model."""
+    """Only Apertus's vision tokenizer (0.9 GB, fp32) plus the config, without the 8B language model.
+
+    Codes are an argmax over a 131k codebook, so precision matters: half precision flips ~7% of codes (Apertus 1.5
+    report, section 2.3.1). TF32 is switched off so A100/H200 encodings match the strict-fp32 T4 encodings used for
+    training, and encoding never runs under autocast.
+    """
     import torch
     from safetensors.torch import load_file
     from transformers import AutoConfig
     from transformers.models.apertus1p5.modeling_apertus1p5 import Apertus1p5VisionTokenizerModel
 
+    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = False
     config = AutoConfig.from_pretrained(model_dir)
     tokenizer = Apertus1p5VisionTokenizerModel(config.vision_tokenizer_config)
     state = load_file(f"{model_dir}/model-vision_tokenizer-model.safetensors")
@@ -331,7 +338,7 @@ def encode_row(processor, vision_tokenizer, config, image_path, context_text):
     )
     device = next(vision_tokenizer.parameters()).device
     pixel_values, sizes = inputs["pixel_values"].to(device), inputs["image_sizes"]
-    with torch.no_grad():
+    with torch.no_grad(), torch.autocast("cuda", enabled=False):
         codes = []
         for image, size in zip(pixel_values, sizes):
             image = image[None, :, : int(size[0]), : int(size[1])]
