@@ -449,7 +449,8 @@ ACCUM = int(os.environ.get("ACCUM", "4"))
 LR_LORA = float(os.environ.get("LR_LORA", "2e-4"))
 LR_HEAD = float(os.environ.get("LR_HEAD", "1e-3"))
 LORA_R = int(os.environ.get("LORA_R", "16"))
-RARE_TARGET, MAX_REPEATS = 200, 3
+RARE_TARGET = int(os.environ.get("RARE_TARGET", "200"))
+MAX_REPEATS = int(os.environ.get("MAX_REPEATS", "3"))
 OUT_DIR = Path(os.environ.get("OUT_DIR", "/root/run"))
 TOKENS_DIR = os.environ.get("TOKENS_DIR", "")
 GRAD_CKPT = os.environ.get("GRAD_CKPT", "1") == "1"
@@ -465,6 +466,10 @@ SIGLIP_DENSE = os.environ.get("SIGLIP_DENSE", "0") == "1"
 # Dense soft tokens per side for each image stream: 16 -> 256 tokens (2x2 unshuffle of a 32x32 grid); 8 -> 64 tokens
 # (2x2 average, then 2x2 unshuffle): a ~2.5x shorter Apertus sequence, the main inference-cost lever.
 SOFT_GRID = int(os.environ.get("SOFT_GRID", "16"))
+# SIGLIP_PAD: pad to a white square before SigLIP instead of letting its processor stretch the image (keeps shapes and
+# angles). SIGLIP_TILES: also encode a 2x2 grid of tiles from the 1024 px image, 64 tokens each, for small text/detail.
+SIGLIP_PAD = os.environ.get("SIGLIP_PAD", "0") == "1"
+SIGLIP_TILES = os.environ.get("SIGLIP_TILES", "0") == "1"
 PROFILE = {"images": 0.0, "encoders": 0.0}
 NO_VQ = os.environ.get("NO_VQ", "0") == "1"
 SIGLIP_TRAIN_BLOCKS = int(os.environ.get("SIGLIP_TRAIN_BLOCKS", "0"))
@@ -499,11 +504,14 @@ EXTRA_IDS = {}
 def configure(config):
     """Restore the input layout a run was trained with (OCR line, SigLIP soft tokens), before building the Classifier."""
     global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS, DINO, DINO_SIZE, DINO_TRAIN_BLOCKS, DINO_INIT, SOFT_GRID
+    global SIGLIP_PAD, SIGLIP_TILES
     SIGLIP = bool(config.get("siglip"))
     SIGLIP_MODEL = config.get("siglip_model") or SIGLIP_MODEL
     SIGLIP_GRID = int(config.get("siglip_grid") or SIGLIP_GRID)
     SIGLIP_DENSE = bool(config.get("siglip_dense"))
     SOFT_GRID = int(config.get("soft_grid") or 16)
+    SIGLIP_PAD = bool(config.get("siglip_pad"))
+    SIGLIP_TILES = bool(config.get("siglip_tiles"))
     NO_VQ = bool(config.get("no_vq"))
     SIGLIP_TRAIN_BLOCKS = int(config.get("siglip_train_blocks") or 0)
     DINO = config.get("dino") or ""
@@ -556,6 +564,14 @@ def extra_ids(tokenizer, image_id, mirrored):
     return EXTRA_IDS[image_id]
 
 
+def square_tiles(image, side=1024, tile=512):
+    """The image padded to a white side x side square, cut into a 2x2 grid of tile x tile crops (row-major)."""
+    from PIL import ImageOps
+
+    square = ImageOps.pad(image, (side, side), color="white")
+    return [square.crop((x, y, x + tile, y + tile)) for y in (0, tile) for x in (0, tile)]
+
+
 class VisualAdapter(nn.Module):
     """Frozen open-weights image encoder (SigLIP2) + trained projector into Apertus's embedding space.
     It only supplies extra input tokens; Apertus's own layers and heads make the classification."""
@@ -592,6 +608,10 @@ class VisualAdapter(nn.Module):
                                      nn.LayerNorm(width, elementwise_affine=False)).to(device)
         self.gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
         self.count = (SOFT_GRID * SOFT_GRID if SIGLIP_DENSE else SIGLIP_GRID * SIGLIP_GRID) + 1
+        if SIGLIP_TILES:
+            # 4 tiles x 8x8 tokens; a learned embedding per tile tells Apertus which quadrant each token comes from.
+            self.tile_position = nn.Parameter(torch.zeros(4, width, device=device))
+            self.count += 4 * 64
         self.dino, self.dino_trainable = None, []
         if DINO:
             # Second stream: DINOv2 (self-supervised, no captions) keeps geometry and orientation that SigLIP's
@@ -638,7 +658,8 @@ class VisualAdapter(nn.Module):
             self.count += self.dino_grid ** 2 + 1
 
     @staticmethod
-    def decode(path, side=512):
+    def decode(path, side=None):
+        side = side or (1024 if SIGLIP_TILES else 512)
         from PIL import Image as PILImage
 
         with PILImage.open(path) as image:
@@ -667,7 +688,16 @@ class VisualAdapter(nn.Module):
         device = self.project[0].weight.device
         t0 = time.time()
         images = self.images(batch)
-        pixels = self.processor.image_processor(images=images, return_tensors="pt")["pixel_values"]
+        tiles = [t for image in images for t in square_tiles(image)] if SIGLIP_TILES else []
+        if SIGLIP_TILES or SIGLIP_PAD:
+            from PIL import ImageOps
+
+            # Global view: padded square (no stretching). Tiles need the full-resolution decode, so shrink here.
+            globals_ = [ImageOps.pad(image, (512, 512), color="white") if SIGLIP_PAD else image.resize((512, 512)) if SIGLIP_TILES else image
+                        for image in images]
+        else:
+            globals_ = images
+        pixels = self.processor.image_processor(images=globals_, return_tensors="pt")["pixel_values"]
         PROFILE["images"] += time.time() - t0
         torch.cuda.synchronize()
         t1 = time.time()
@@ -687,6 +717,19 @@ class VisualAdapter(nn.Module):
                 grid = F.adaptive_avg_pool2d(grid, SIGLIP_GRID).flatten(2).transpose(1, 2)
             tokens = torch.cat([grid, pooled], dim=1)
         soft = self.project(tokens) * self.gain
+        if SIGLIP_TILES:
+            tile_pixels = self.processor.image_processor(images=tiles, return_tensors="pt")["pixel_values"]
+            with torch.set_grad_enabled(grad), torch.autocast("cuda", dtype=torch.bfloat16):
+                tile_out = self.encoder(pixel_values=tile_pixels.to(device, next(self.encoder.parameters()).dtype))
+            with torch.set_grad_enabled(grad):
+                th = tile_out.last_hidden_state
+                tside = int(th.shape[1] ** 0.5)
+                tgrid = th.transpose(1, 2).reshape(th.shape[0], -1, tside, tside).float()
+                tgrid = F.adaptive_avg_pool2d(tgrid, 16)
+                tgrid = F.pixel_unshuffle(tgrid, 2).flatten(2).transpose(1, 2)  # (4B, 64, 4*hidden)
+            tile_tokens = self.project(tgrid) * self.gain  # (4B, 64, width)
+            tile_tokens = tile_tokens.view(len(images), 4, 64, -1) + self.tile_position.view(1, 4, 1, -1).to(tile_tokens.dtype)
+            soft = torch.cat([soft, tile_tokens.flatten(1, 2)], dim=1)
         if self.dino is None:
             torch.cuda.synchronize()
             PROFILE["encoders"] += time.time() - t1
@@ -839,6 +882,8 @@ def training_examples(rows):
 def adapter_state(adapter):
     """Projector, gain and any fine-tuned SigLIP blocks: everything inference needs beyond the base encoder."""
     state = {"project": adapter.project.state_dict(), "gain": adapter.gain.detach().cpu()}
+    if hasattr(adapter, "tile_position"):
+        state["tile_position"] = adapter.tile_position.detach().cpu()
     if adapter.trainable:
         named = dict(adapter.encoder.named_parameters())
         state["encoder"] = {n: named[n].detach().cpu() for n in adapter.trainable}
@@ -854,6 +899,8 @@ def adapter_state(adapter):
 def load_adapter_state(adapter, state):
     adapter.project.load_state_dict(state["project"])
     adapter.gain.data.copy_(state["gain"])
+    if hasattr(adapter, "tile_position"):
+        adapter.tile_position.data.copy_(state["tile_position"])
     for key, module in (("encoder", adapter.encoder), ("dino_encoder", adapter.dino)):
         if state.get(key):
             named = dict(module.named_parameters())
@@ -1141,6 +1188,7 @@ def main(model_dir):
     build_suffix(processor.tokenizer)
     set_image_span(processor.tokenizer)
     assert not NO_VQ or (SIGLIP and TOKENS), "NO_VQ needs SIGLIP=1 and cached prompt tokens"
+    assert not SIGLIP_TILES or SIGLIP_DENSE, "SIGLIP_TILES needs SIGLIP_DENSE=1 (tile tokens share the dense projector)"
     if OCR_DIR:
         load_ocr(OCR_DIR)
     print("dimension queries appended after the prompt:", repr(processor.tokenizer.decode(SUFFIX["ids"])), flush=True)
@@ -1167,7 +1215,8 @@ def main(model_dir):
                "batch": BATCH, "accum": ACCUM, "perspective_smoothing": PERSPECTIVE_SMOOTHING, "prompt": PROMPT,
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
-               "siglip_dense": SIGLIP_DENSE, "soft_grid": SOFT_GRID, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
+               "siglip_dense": SIGLIP_DENSE, "soft_grid": SOFT_GRID, "siglip_pad": SIGLIP_PAD, "siglip_tiles": SIGLIP_TILES,
+               "rare_target": RARE_TARGET, "max_repeats": MAX_REPEATS, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
                "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS,
                "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT,
@@ -1190,6 +1239,8 @@ def main(model_dir):
     lora_params = [p for p in model.parameters() if p.requires_grad]
     groups = [{"params": lora_params, "lr": LR_LORA}, {"params": classifier.heads.parameters(), "lr": LR_HEAD}]
     adapter_params = (list(classifier.adapter.project.parameters()) + [classifier.adapter.gain]) if classifier.adapter is not None else []
+    if classifier.adapter is not None and hasattr(classifier.adapter, "tile_position"):
+        adapter_params.append(classifier.adapter.tile_position)
     if classifier.adapter is not None and classifier.adapter.dino is not None:
         adapter_params += list(classifier.adapter.dino_project.parameters()) + [classifier.adapter.dino_gain]
     if adapter_params:

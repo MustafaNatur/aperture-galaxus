@@ -42,7 +42,7 @@ def to_fp8(model):
     print("Apertus linear layers quantised to FP8", flush=True)
 
 
-LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "dino_init", "soft_grid", "prompt", "queries")
+LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "dino_init", "soft_grid", "siglip_pad", "siglip_tiles", "prompt", "queries")
 
 
 def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
