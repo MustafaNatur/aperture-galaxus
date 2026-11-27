@@ -156,7 +156,9 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         if not use_fp8:
             model.unmerge_adapter()  # restore the base weights before the next ensemble member's adapter
         rates.append(rate)
-        variant = json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query"
+        # BEST_HEADS overrides the run's own choice: ALL_DATA runs train on their holdout, so their best_heads is picked
+        # on training data; use the honest out-of-fold winner instead (e.g. avg_tta for the 4B setup).
+        variant = os.environ.get("BEST_HEADS") or (json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query")
         if not infer_tta and variant not in all_probs:
             variant = variant.split("_")[0]  # same heads, single view (INFER_TTA=0)
         if variant not in all_probs:
