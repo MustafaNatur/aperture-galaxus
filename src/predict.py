@@ -21,7 +21,7 @@ from imagetokens import encode_row, load_vision_tokenizer
 from train_lora import TOKENS, Classifier, context, predict
 
 
-def main(model_dir, csv, run, out, image_size=384):
+def predict_main(model_dir, csv, run, out, image_size=384):
     import transformers
     from peft import PeftModel
 
@@ -78,4 +78,4 @@ if __name__ == "__main__":
     parser.add_argument("--run", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
-    main(args.model_dir, args.csv, args.run, args.out)
+    predict_main(args.model_dir, args.csv, args.run, args.out)

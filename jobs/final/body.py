@@ -1,0 +1,31 @@
+import py7zr
+from huggingface_hub import HfApi, snapshot_download
+
+RUN_REPO = os.environ.get("RUN_REPO", "mi11ion/aperture-lora-runs")
+RUN_NAME = os.environ["RUN_NAME"]
+PARTS = os.environ.get("PARTS", "dev").split(",")
+OUT = Path("/data/final_out")
+OUT.mkdir(parents=True, exist_ok=True)
+started_all = time.time()
+
+model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
+run_dir = Path(snapshot_download(RUN_REPO, allow_patterns=[f"{RUN_NAME}/*"], local_dir="/data/runs")) / RUN_NAME
+if "final" in PARTS:
+    final_dir = DATA_DIR / "final"
+    if not (final_dir / "final.csv").exists():
+        with py7zr.SevenZipFile(DATA_DIR / "final_encrypted.bin", password=os.environ["PASSPHRASE"]) as archive:
+            archive.extractall(final_dir)
+    print("final images:", len(read_part(final_dir / "final.csv")), flush=True)
+
+timings = {}
+for part in PARTS:
+    csv = DATA_DIR / "dev.csv" if part == "dev" else DATA_DIR / "final" / "final.csv"
+    t0 = time.time()
+    predict_main(model_dir, csv, run_dir, OUT)
+    timings[part] = round(time.time() - t0)
+    TOKENS.clear()
+print("seconds per part (end to end incl. model load):", timings, flush=True)
+
+api = HfApi()
+api.upload_folder(folder_path=str(OUT), repo_id=RUN_REPO, path_in_repo=f"{RUN_NAME}/predictions_{time.strftime('%d%H%M')}")
+print("uploaded predictions; total", round(time.time() - started_all), "s")
