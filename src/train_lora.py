@@ -70,10 +70,16 @@ def ocr_text_from_items(items, min_conf=0.3, max_chars=200):
 
 def load_ocr(ocr_dir, min_conf=0.3, max_chars=200):
     """OCR text per image (an open-weights helper reads the visible text; Apertus decides)."""
-    for path in Path(ocr_dir).rglob("*.json"):
+    succeeded, failed = set(), 0
+    for path in sorted(Path(ocr_dir).rglob("*.json")):
         for image_id, items in json.load(open(path)).items():
-            OCR_TEXT[image_id] = ocr_text_from_items(items, min_conf, max_chars) if isinstance(items, list) else ""
-    print(f"OCR text for {len(OCR_TEXT)} images ({sum(bool(t) for t in OCR_TEXT.values())} with text)", flush=True)
+            if isinstance(items, list):
+                OCR_TEXT[image_id] = ocr_text_from_items(items, min_conf, max_chars)
+                succeeded.add(image_id)
+            elif image_id not in succeeded:
+                OCR_TEXT[image_id] = ""  # an OCR error never overwrites a successful read from another file
+    failed = len(OCR_TEXT) - len(succeeded)
+    print(f"OCR text for {len(OCR_TEXT)} images ({sum(bool(t) for t in OCR_TEXT.values())} with text, {failed} OCR failures)", flush=True)
 
 
 def extra_ids(tokenizer, image_id, mirrored):

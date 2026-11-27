@@ -108,8 +108,31 @@ def read_part(csv_path):
     return frame
 
 
+FOLD = int(os.environ.get("FOLD", "-1"))
+NFOLDS = int(os.environ.get("NFOLDS", "3"))
+
+
+def fold_of_products(labeled, holdout_products):
+    """Product -> fold for K-fold cross-validation. Fold 0 holds the frozen holdout products (so its scores stay
+    comparable with the single-holdout runs); the other products go, in a seeded order, to the fold with the fewest
+    images so far. Deterministic: every account computes the same folds."""
+    images = labeled["product_id"].value_counts()
+    folds, sizes = {}, [0] * NFOLDS
+    for product_id in sorted(holdout_products):
+        folds[product_id] = 0
+        sizes[0] += int(images.get(product_id, 0))
+    rest = sorted(set(images.index) - set(holdout_products))
+    random.Random(SEED).shuffle(rest)
+    for product_id in rest:
+        k = min(range(NFOLDS), key=lambda f: sizes[f])
+        folds[product_id] = k
+        sizes[k] += int(images[product_id])
+    return folds
+
+
 def frozen_split():
-    """Train and holdout rows. The holdout products are written once and then always read back, hashed."""
+    """Train and holdout rows. The holdout products are written once and then always read back, hashed.
+    With FOLD=k (0..NFOLDS-1), the "holdout" is fold k of a product-level K-fold split instead."""
     labeled = read_part(DATA_DIR / "train.csv")
     if not SPLIT_FILE.exists():
         images_per_product = labeled["product_id"].value_counts()
@@ -123,13 +146,18 @@ def frozen_split():
             count += images_per_product[product_id]
         SPLIT_FILE.write_text("\n".join(sorted(chosen)) + "\n")
     holdout_products = set(SPLIT_FILE.read_text().split())
+    if FOLD >= 0:
+        folds = fold_of_products(labeled, holdout_products)
+        in_fold = labeled["product_id"].map(folds) == FOLD
+        return labeled[~in_fold].reset_index(drop=True), labeled[in_fold].reset_index(drop=True)
     is_holdout = labeled["product_id"].isin(holdout_products)
     return labeled[~is_holdout].reset_index(drop=True), labeled[is_holdout].reset_index(drop=True)
 
 
 def split_hash():
-    """SHA-256 of the frozen holdout product list, printed with every score."""
-    return hashlib.sha256(SPLIT_FILE.read_bytes()).hexdigest()[:16]
+    """SHA-256 of the frozen holdout product list, printed with every score (with the fold, in K-fold mode)."""
+    digest = hashlib.sha256(SPLIT_FILE.read_bytes()).hexdigest()[:16]
+    return f"{digest} fold {FOLD}/{NFOLDS}" if FOLD >= 0 else digest
 
 
 def opaque_rgb_on_white(image):
