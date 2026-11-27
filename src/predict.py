@@ -23,12 +23,24 @@ from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_tex
 from ocr import make_readers, ocr_rows
 
 
-def predict_main(model_dir, csv, run, out, image_size=None):
+LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "prompt", "queries")
+
+
+def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
+    """run: one run directory, or a list of them (an ensemble, e.g. the K fold models): inputs (prompt tokens, OCR)
+    are built once, the base model is loaded once with each run's LoRA as a named adapter, and the runs' class
+    probabilities are averaged."""
     import transformers
     from peft import PeftModel
 
-    run, out = Path(run), Path(out)
-    run_config = json.load(open(run / "run_config.json")) if (run / "run_config.json").exists() else {}
+    runs = [Path(r) for r in (run if isinstance(run, (list, tuple)) else [run])]
+    out = Path(out)
+    configs = [json.load(open(r / "run_config.json")) if (r / "run_config.json").exists() else {} for r in runs]
+    for r, c in zip(runs[1:], configs[1:]):
+        differs = {k: (configs[0].get(k), c.get(k)) for k in LAYOUT_KEYS if configs[0].get(k) != c.get(k)}
+        if differs:
+            raise ValueError(f"{r} has a different input layout from {runs[0]}: {differs}")
+    run, run_config = runs[0], configs[0]
     configure(run_config)
     if image_size is None:
         image_size = run_config.get("image_size", 384)
@@ -75,24 +87,46 @@ def predict_main(model_dir, csv, run, out, image_size=None):
 
     model_class = getattr(transformers, "AutoModelForMultimodalLM", None) or transformers.AutoModelForImageTextToText
     model = model_class.from_pretrained(model_dir, dtype=torch.bfloat16, device_map={"": 0})
-    model = PeftModel.from_pretrained(model, run / "adapter")
-    model.eval()
-    classifier = Classifier(model, processor)
-    state = torch.load(run / "heads.pt", map_location="cuda:0")
-    for d, head in zip(DIMENSIONS, classifier.query_heads):
-        head.load_state_dict(state["query"][d])
-    for d, head in zip(DIMENSIONS, classifier.pooled_heads):
-        head.load_state_dict(state["pooled"][d])
-    if classifier.adapter is not None:
-        load_adapter_state(classifier.adapter, torch.load(run / "visual_projector.pt", map_location="cuda:0"))
-    all_probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
-    variant = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
-    if variant not in all_probs:
-        raise KeyError(f"best heads {variant} not produced at inference (variants: {sorted(all_probs)})")
-    probs = all_probs[variant]
-    print("heads used:", variant)
+    probs, rates = None, []
+    for k, (r, c) in enumerate(zip(runs, configs)):
+        configure(c)
+        name = f"run{k}"
+        if k == 0:
+            model = PeftModel.from_pretrained(model, str(r / "adapter"), adapter_name=name)
+        else:
+            model.load_adapter(str(r / "adapter"), adapter_name=name)
+        model.set_adapter(name)
+        model.eval()
+        classifier = Classifier(model, processor)
+        state = torch.load(r / "heads.pt", map_location="cuda:0")
+        for d, head in zip(DIMENSIONS, classifier.query_heads):
+            head.load_state_dict(state["query"][d])
+        for d, head in zip(DIMENSIONS, classifier.pooled_heads):
+            head.load_state_dict(state["pooled"][d])
+        if classifier.adapter is not None:
+            load_adapter_state(classifier.adapter, torch.load(r / "visual_projector.pt", map_location="cuda:0"))
+        all_probs, rate = predict(classifier, processor, torch.device("cuda:0"), rows)
+        rates.append(rate)
+        variant = json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query"
+        if variant not in all_probs:
+            raise KeyError(f"best heads {variant} not produced at inference (variants: {sorted(all_probs)})")
+        print(f"{r.name}: heads {variant}, {rate:.2f} img/s", flush=True)
+        if probs is None:
+            probs = {d: all_probs[variant][d] / len(runs) for d in DIMENSIONS}
+        else:
+            for d in DIMENSIONS:
+                probs[d] = probs[d] + all_probs[variant][d] / len(runs)
+        del classifier
+        torch.cuda.empty_cache()
+    forward_rate = 1.0 / sum(1.0 / r for r in rates)
 
-    config = json.load(open(run / "postproc.json")) if (run / "postproc.json").exists() else {"constraints": False, "method": "raw"}
+    # Post-processing: an explicit file, else the run's own (single run), else raw argmax for an ensemble.
+    if postproc:
+        config = json.load(open(postproc))
+    elif len(runs) == 1 and (run / "postproc.json").exists():
+        config = json.load(open(run / "postproc.json"))
+    else:
+        config = {"constraints": False, "method": "raw"}
     print("post-processing:", {k: config.get(k) for k in ("method", "constraints")}, flush=True)
     np.savez(out / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)
     answers = finalize(rows["image_id"].tolist(), probs, rows["category"].tolist(), config, rows["product_id"].tolist())
@@ -104,6 +138,7 @@ def predict_main(model_dir, csv, run, out, image_size=None):
         "images": len(rows),
         "encode_img_per_s": round(len(rows) / encode_seconds, 2),
         "ocr_img_per_s": round(len(rows) / ocr_seconds, 2) if ocr_seconds else None,
+        "models": len(runs),
         "forward_img_per_s": round(forward_rate, 2),
         "end_to_end_seconds_including_model_load": round(total),
     }))
@@ -113,7 +148,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--csv", required=True)
-    parser.add_argument("--run", required=True)
+    parser.add_argument("--run", required=True, nargs="+", help="one run dir, or several for an averaged ensemble")
     parser.add_argument("--out", required=True)
+    parser.add_argument("--postproc", default=None)
     args = parser.parse_args()
-    predict_main(args.model_dir, args.csv, args.run, args.out)
+    predict_main(args.model_dir, args.csv, args.run, args.out, postproc=args.postproc)
