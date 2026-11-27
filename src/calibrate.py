@@ -119,7 +119,8 @@ def main():
     zero = {d: np.zeros(len(CLASSES[d])) for d in DIMENSIONS}
     score_predictions(rows, biased_answers(ids, probs, zero), f"{tag} raw argmax")
 
-    priors = class_priors(train_complement)
+    # A full out-of-fold run covers all of train.csv, so there is no complement: use the labelled rows themselves.
+    priors = class_priors(train_complement if len(train_complement) else rows)
     categories = rows["category"].tolist()
     folds = list(GroupKFold(2).split(rows, groups=rows["product_id"]))
     results = {}

@@ -149,10 +149,13 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         if classifier.adapter is not None:
             load_adapter_state(classifier.adapter, torch.load(r / "visual_projector.pt", map_location="cuda:0"))
         model.merge_adapter()  # LoRA folded into the base weights for inference (no per-layer adapter overhead)
-        if os.environ.get("FP8") == "1" and len(runs) == 1:
+        use_fp8 = os.environ.get("FP8") == "1" and len(runs) == 1  # FP8 weights cannot be unmerged: single model only
+        if os.environ.get("FP8") == "1" and not use_fp8:
+            print("FP8 ignored for an ensemble (adapters must be unmerged between members)", flush=True)
+        if use_fp8:
             to_fp8(model)
         all_probs, rate = predict(classifier, processor, torch.device("cuda:0"), rows)
-        if os.environ.get("FP8") != "1":
+        if not use_fp8:
             model.unmerge_adapter()  # restore the base weights before the next ensemble member's adapter
         rates.append(rate)
         variant = json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query"
