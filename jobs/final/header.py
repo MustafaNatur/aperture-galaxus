@@ -14,6 +14,7 @@
 #   "py7zr",
 #   "easyocr",
 #   "scikit-learn",
+#   "torchao",
 # ]
 # ///
 import os

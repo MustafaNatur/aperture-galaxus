@@ -14,6 +14,7 @@
 #   "py7zr",
 #   "easyocr",
 #   "scikit-learn",
+#   "torchao",
 # ]
 # ///
 import os
@@ -1471,6 +1472,24 @@ import torch
 
 
 
+def to_fp8(model):
+    """FP8 (dynamic activation + weight, per-row scales) for the Apertus language model's linear layers only, after the
+    LoRA is merged; heads and image encoders stay bf16. Ada/Hopper GPUs (L40S, H100/H200) run these on FP8 cores."""
+    from torch import nn
+    from torchao.quantization import quantize_
+
+    try:
+        from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow
+        config = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow())
+    except ImportError:
+        from torchao.quantization import PerRow, float8_dynamic_activation_float8_weight
+        config = float8_dynamic_activation_float8_weight(granularity=PerRow())
+    keep = lambda module, name: (isinstance(module, nn.Linear) and "language_model" in name and "lora_" not in name
+                                 and "lm_head" not in name and module.in_features % 16 == 0 and module.out_features % 16 == 0)
+    quantize_(model, config, filter_fn=keep)
+    print("Apertus linear layers quantised to FP8", flush=True)
+
+
 LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "dino_init", "soft_grid", "prompt", "queries")
 
 
@@ -1578,8 +1597,11 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         if classifier.adapter is not None:
             load_adapter_state(classifier.adapter, torch.load(r / "visual_projector.pt", map_location="cuda:0"))
         model.merge_adapter()  # LoRA folded into the base weights for inference (no per-layer adapter overhead)
+        if os.environ.get("FP8") == "1" and len(runs) == 1:
+            to_fp8(model)
         all_probs, rate = predict(classifier, processor, torch.device("cuda:0"), rows)
-        model.unmerge_adapter()  # restore the base weights before the next ensemble member's adapter
+        if os.environ.get("FP8") != "1":
+            model.unmerge_adapter()  # restore the base weights before the next ensemble member's adapter
         rates.append(rate)
         variant = json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query"
         if not infer_tta and variant not in all_probs:
