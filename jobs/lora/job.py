@@ -1137,8 +1137,12 @@ def main(model_dir):
         optimizer.zero_grad(set_to_none=True)
         step_before = step
         for batch_index, batch in enumerate(length_batches(examples, BATCH)):
+            paired = []
             if PAIR_MIRROR:
-                batch = list(batch) + [(row, True) for row, _ in batch]
+                # Mirrors only for images with a human perspective label (the only dimension the pairing serves).
+                paired = [i for i, (row, _) in enumerate(batch)
+                          if row["perspective_source"] == "human" and row["perspective"] in CLASSES["perspective"]]
+                batch = list(batch) + [(batch[i][0], True) for i in paired]
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             logits = classifier(batch_inputs(processor, device, batch), batch)
             losses = []
@@ -1149,16 +1153,16 @@ def main(model_dir):
                         smoothing = PERSPECTIVE_SMOOTHING if DIMENSIONS[k] == "perspective" else 0.0
                         weight = single_weight if DIMENSIONS[k] == "perspective" else 1.0
                         losses.append(weight * F.cross_entropy(l.float(), y[:, k], ignore_index=-100, label_smoothing=smoothing))
-            if PAIR_MIRROR:
-                half = len(batch) // 2
+            if paired:
+                base = len(batch) - len(paired)
+                index = torch.tensor(paired, device=device)
                 k = DIMENSIONS.index("perspective")
-                yp = y[:half, k]
-                if (yp >= 0).any():
-                    d = logits["direction"].float()
-                    for variant in ("query", "pooled"):
-                        l = logits[variant][k].float()
-                        z = equivariant_logits(l[:half], l[half:], d[:half], d[half:])
-                        losses.append(F.cross_entropy(z, yp, ignore_index=-100, label_smoothing=PERSPECTIVE_SMOOTHING))
+                yp = y[index, k]
+                d = logits["direction"].float()
+                for variant in ("query", "pooled"):
+                    l = logits[variant][k].float()
+                    z = equivariant_logits(l[index], l[base:], d[index], d[base:])
+                    losses.append(F.cross_entropy(z, yp, ignore_index=-100, label_smoothing=PERSPECTIVE_SMOOTHING))
             loss = torch.stack(losses).mean() / ACCUM
             loss.backward()
             running.append(loss.item() * ACCUM)
