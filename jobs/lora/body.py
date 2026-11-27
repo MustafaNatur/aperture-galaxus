@@ -2,6 +2,7 @@ from huggingface_hub import HfApi, snapshot_download
 
 RUN_REPO = os.environ.get("RUN_REPO", "mi11ion/aperture-lora-runs")
 RUN_NAME = os.environ.get("RUN_NAME", time.strftime("run-%H%M"))
+model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
 if os.environ.get("TOKENS_KERNEL"):
     from kaggle.api.kaggle_api_extended import KaggleApi
 
@@ -9,11 +10,18 @@ if os.environ.get("TOKENS_KERNEL"):
     kaggle_api.authenticate()
     tokens_dir = Path("/data/tokens_out")
     for kernel in os.environ["TOKENS_KERNEL"].split(","):
+        for attempt in range(90):
+            status = str(kaggle_api.kernels_status(kernel))
+            if "COMPLETE" in status.upper():
+                break
+            if "ERROR" in status.upper() or "CANCEL" in status.upper():
+                raise RuntimeError(f"{kernel}: {status}")
+            print(f"waiting for {kernel}: {status}", flush=True)
+            time.sleep(60)
         target = tokens_dir / kernel.split("/")[-1]
         kaggle_api.kernels_output(kernel, path=str(target))
         print(f"{len(list(target.rglob('*.npz')))} token shards from {kernel}", flush=True)
     TOKENS_DIR = str(tokens_dir)
-model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
 main(model_dir)
 api = HfApi()
 api.create_repo(RUN_REPO, private=True, exist_ok=True)
