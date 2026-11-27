@@ -48,6 +48,8 @@ import metric  # noqa: E402  the organisers' leaderboard metric, shipped with th
 DIMENSIONS = list(metric.DIMENSIONS)
 CLASSES = {dimension: sorted(metric.VALID_CLASSES[dimension]) for dimension in DIMENSIONS}
 
+PROMPT = "Classify this product image along six dimensions."
+
 MIRRORED_PERSPECTIVES = {
     "front_angle_left": "front_angle_right",
     "front_angle_right": "front_angle_left",

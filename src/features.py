@@ -23,11 +23,9 @@ if os.environ.get("HF_TOKEN"):
 else:
     MODEL_REPO, MODEL_REVISION = MIRROR_REPO, MIRROR_REVISION
 
-TASK_PROMPT = (
-    "You classify one product image of an online shop along six dimensions: subject (what the image shows), "
-    "background, perspective (where the product's front points, seen from the camera), whether a real person or "
-    "animal is present, the kind of text overlay, and the language of the visible text."
-)
+from common import PROMPT
+
+TASK_PROMPT = PROMPT
 
 
 def load_apertus(model_dir, dtype_name="float16"):

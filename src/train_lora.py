@@ -20,8 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from common import CLASSES, DATA_DIR, DIMENSIONS, MIRRORED_PERSPECTIVES, frozen_split, prepared_jpeg, read_part, score_predictions
-from features import TASK_PROMPT
+from common import CLASSES, DATA_DIR, DIMENSIONS, MIRRORED_PERSPECTIVES, PROMPT, frozen_split, prepared_jpeg, read_part, score_predictions
 from imagetokens import load_shards
 
 SEED = 3407
@@ -89,6 +88,12 @@ def training_examples(rows):
     return examples
 
 
+def backbone(model):
+    """The Apertus transformer without lm_head (LoRA layers stay in place): no 131k-vocab projection per token."""
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    return base.model
+
+
 class Classifier(nn.Module):
     """Apertus (with LoRA) plus six heads initialised from its own lm_head rows for the class names."""
 
@@ -103,17 +108,21 @@ class Classifier(nn.Module):
             for name in CLASSES[dimension]:
                 ids = tokenizer(" " + name.replace("_", " "), add_special_tokens=False)["input_ids"]
                 rows.append(lm_head[ids].mean(0))
-            head = nn.Linear(lm_head.shape[1], len(CLASSES[dimension]), bias=True)
+            head = nn.Linear(2 * lm_head.shape[1], len(CLASSES[dimension]), bias=True)
             with torch.no_grad():
-                head.weight.copy_(torch.stack(rows))
+                head.weight.zero_()
+                head.weight[:, : lm_head.shape[1]].copy_(torch.stack(rows))
                 head.bias.zero_()
             self.heads.append(head.to(lm_head.device))
 
     def forward(self, inputs):
-        output = self.model(**inputs, output_hidden_states=True, use_cache=False)
-        hidden = output.hidden_states[-1]
-        last = inputs["attention_mask"].sum(1) - 1
-        pooled = hidden[torch.arange(hidden.shape[0], device=hidden.device), last].float()
+        hidden = backbone(self.model)(**inputs, use_cache=False).last_hidden_state
+        mask = inputs["attention_mask"]
+        last = mask.sum(1) - 1
+        last_state = hidden[torch.arange(hidden.shape[0], device=hidden.device), last].float()
+        weights = mask.unsqueeze(-1).to(hidden.dtype)
+        mean_state = ((hidden * weights).sum(1) / weights.sum(1)).float()
+        pooled = torch.cat([last_state, mean_state], dim=1)
         return [head(pooled.to(head.weight.device)) for head in self.heads]
 
 
@@ -140,7 +149,7 @@ def batch_inputs(processor, device, batch, image_dir="/tmp/train_imgs"):
         path = f"{image_dir}/{os.getpid()}_{i}.jpg"
         open(path, "wb").write(prepared_jpeg(row["image_file"], mirrored=mirrored, image_size=IMAGE_SIZE))
         conversations.append([
-            {"role": "system", "content": TASK_PROMPT},
+            {"role": "system", "content": PROMPT},
             {"role": "user", "content": [{"type": "image", "url": path}, {"type": "text", "text": context(row)}]},
         ])
     processor.tokenizer.padding_side = "right"
@@ -206,7 +215,7 @@ def extract_frozen(model, processor, device, rows_by_part, out_dir, batch_size=P
             index = order[start : start + batch_size]
             inputs = batch_inputs(processor, device, [(records[i], mirrored) for i in index])
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                states = model(**inputs, output_hidden_states=True, use_cache=False).hidden_states
+                states = backbone(model)(**inputs, output_hidden_states=True, use_cache=False).hidden_states
             n = len(states) - 1
             last = inputs["attention_mask"].sum(1) - 1
             rows_i = torch.arange(len(index), device=last.device)
@@ -238,7 +247,7 @@ def main(model_dir):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     train_rows, holdout_rows = frozen_split()
     if TOKENS_DIR:
-        TOKENS.update(load_shards(sorted(Path(TOKENS_DIR).glob("*.npz"))))
+        TOKENS.update(load_shards(sorted(Path(TOKENS_DIR).rglob("*.npz"))))
         keep = lambda rows: rows[rows["image_id"].isin(TOKENS)].reset_index(drop=True)
         print(f"cached token sequences: {len(TOKENS)}; train {len(train_rows)} -> {len(keep(train_rows))}, holdout {len(holdout_rows)} -> {len(keep(holdout_rows))}")
         train_rows, holdout_rows = keep(train_rows), keep(holdout_rows)
@@ -288,7 +297,7 @@ def main(model_dir):
             loss.backward()
             running.append(loss.item() * ACCUM)
             if (batch_index + 1) % ACCUM == 0:
-                torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
+                torch.nn.utils.clip_grad_norm_(lora_params + list(classifier.heads.parameters()), 1.0)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)

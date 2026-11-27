@@ -1,0 +1,76 @@
+"""Standalone inference: images -> Apertus image tokens -> one forward pass -> 6 heads -> calibrated classes.
+
+Usage (on a GPU):
+    python src/predict.py --csv <final.csv or dev.csv> --run <dir with adapter/, heads.pt, biases.json> --out <dir>
+
+Same path as training: each image is encoded once by Apertus's fp32 vision tokenizer into its token ids, then the
+LoRA-adapted Apertus reads the prompt once and the heads score all 41 classes. Writes <out>/<part>.jsonl,
+<out>/<part>_probs.npz and prints images/s for encoding, for the forward pass and end to end.
+"""
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from common import CLASSES, DIMENSIONS, prepared_jpeg, read_part
+from imagetokens import encode_row, load_vision_tokenizer
+from train_lora import TOKENS, Classifier, context, predict
+
+
+def main(model_dir, csv, run, out, image_size=384):
+    import transformers
+    from peft import PeftModel
+
+    run, out = Path(run), Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    rows = read_part(csv)
+    part = Path(csv).stem
+    started = time.time()
+    vision_tokenizer, config = load_vision_tokenizer(model_dir, "cuda:0")
+    processor = transformers.AutoProcessor.from_pretrained(model_dir)
+    t0 = time.time()
+    for row in rows.to_dict("records"):
+        path = "/tmp/predict_img.jpg"
+        open(path, "wb").write(prepared_jpeg(row["image_file"], image_size=image_size))
+        TOKENS[row["image_id"]] = encode_row(processor, vision_tokenizer, config, path, context(row))
+    encode_seconds = time.time() - t0
+    del vision_tokenizer
+    torch.cuda.empty_cache()
+
+    model_class = getattr(transformers, "AutoModelForMultimodalLM", None) or transformers.AutoModelForImageTextToText
+    model = model_class.from_pretrained(model_dir, dtype=torch.bfloat16, device_map={"": 0})
+    model = PeftModel.from_pretrained(model, run / "adapter")
+    model.eval()
+    classifier = Classifier(model, processor)
+    state = torch.load(run / "heads.pt", map_location="cuda:0")
+    for d, head in zip(DIMENSIONS, classifier.heads):
+        head.load_state_dict(state[d])
+    probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
+
+    biases = json.load(open(run / "biases.json")) if (run / "biases.json").exists() else {d: [0.0] * len(CLASSES[d]) for d in DIMENSIONS}
+    np.savez(out / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)
+    with open(out / f"{part}.jsonl", "w") as handle:
+        for i, image_id in enumerate(rows["image_id"]):
+            answer = {d: CLASSES[d][int((np.log(probs[d][i] + 1e-9) + np.array(biases[d])).argmax())] for d in DIMENSIONS}
+            handle.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")
+    total = time.time() - started
+    print(json.dumps({
+        "images": len(rows),
+        "encode_img_per_s": round(len(rows) / encode_seconds, 2),
+        "forward_img_per_s": round(forward_rate, 2),
+        "end_to_end_seconds_including_model_load": round(total),
+    }))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model-dir", required=True)
+    parser.add_argument("--csv", required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    main(args.model_dir, args.csv, args.run, args.out)

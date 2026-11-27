@@ -9,7 +9,9 @@ per image (and once per mirrored image), not once per epoch, per ablation and pe
 
 import numpy as np
 
-SHORT_PROMPT = "Classify this product image along six dimensions."
+from common import PROMPT
+
+SHORT_PROMPT = PROMPT
 
 
 def load_vision_tokenizer(model_dir, device):

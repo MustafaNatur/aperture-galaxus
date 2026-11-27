@@ -99,6 +99,7 @@ def main():
         extra = {part: (ids, pca.transform(x)) for part, (ids, x) in extra.items()}
 
     groups = train_rows["product_id"].to_numpy()
+    is_mirror = train_rows["image_id"].str.endswith("_m").to_numpy()
     answers = {image_id: {} for image_id in holdout_ids}
     extra_answers = {part: {image_id: {} for image_id in ids} for part, (ids, _) in extra.items()}
     holdout_mask = {d: human_targets(holdout_rows, d) for d in DIMENSIONS}
@@ -106,17 +107,18 @@ def main():
     for dimension in DIMENSIONS:
         classes = CLASSES[dimension]
         mask, y = human_targets(train_rows, dimension)
-        xd, yd, gd = x_train[mask], y[mask], groups[mask]
-        present = sorted(set(yd.tolist()))
+        xd, yd, gd, md = x_train[mask], y[mask], groups[mask], is_mirror[mask]
+        present = sorted(set(yd[~md].tolist()))
         oof = np.zeros((len(yd), len(classes)))
         for fold_train, fold_test in GroupKFold(5).split(xd, yd, gd):
             model = make_model(args.C).fit(xd[fold_train], yd[fold_train])
             oof[np.ix_(fold_test, model.classes_)] = model.predict_proba(xd[fold_test])
-        raw_oof = f1_score(yd, oof.argmax(1), average="macro", labels=present)
+        real = ~md
+        raw_oof = f1_score(yd[real], oof[real].argmax(1), average="macro", labels=present)
         bias = np.zeros(len(classes))
         if not args.no_bias:
-            bias, _ = tune_bias(oof, yd, len(classes))
-        tuned_oof = f1_score(yd, (np.log(oof + 1e-9) + bias).argmax(1), average="macro", labels=present)
+            bias, _ = tune_bias(oof[real], yd[real], len(classes))
+        tuned_oof = f1_score(yd[real], (np.log(oof[real] + 1e-9) + bias).argmax(1), average="macro", labels=present)
         model = make_model(args.C).fit(xd, yd)
         probabilities = np.zeros((len(x_holdout), len(classes)))
         probabilities[:, model.classes_] = model.predict_proba(x_holdout)

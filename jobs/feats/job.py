@@ -83,6 +83,8 @@ import metric  # noqa: E402  the organisers' leaderboard metric, shipped with th
 DIMENSIONS = list(metric.DIMENSIONS)
 CLASSES = {dimension: sorted(metric.VALID_CLASSES[dimension]) for dimension in DIMENSIONS}
 
+PROMPT = "Classify this product image along six dimensions."
+
 MIRRORED_PERSPECTIVES = {
     "front_angle_left": "front_angle_right",
     "front_angle_right": "front_angle_left",
@@ -217,11 +219,9 @@ if os.environ.get("HF_TOKEN"):
 else:
     MODEL_REPO, MODEL_REVISION = MIRROR_REPO, MIRROR_REVISION
 
-TASK_PROMPT = (
-    "You classify one product image of an online shop along six dimensions: subject (what the image shows), "
-    "background, perspective (where the product's front points, seen from the camera), whether a real person or "
-    "animal is present, the kind of text overlay, and the language of the visible text."
-)
+
+
+TASK_PROMPT = PROMPT
 
 
 def load_apertus(model_dir, dtype_name="float16"):
