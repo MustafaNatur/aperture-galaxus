@@ -1342,6 +1342,20 @@ def main(model_dir):
     torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
                 "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)},
                 "direction": classifier.direction.state_dict()}, OUT_DIR / "heads.pt")
+    # Upload the trained model before any prediction, so running out of credit later can never lose it.
+    final = OUT_DIR / "final_model"
+    final.mkdir(exist_ok=True)
+    import shutil
+
+    for name in ("heads.pt", "visual_projector.pt", "run_config.json"):
+        if (OUT_DIR / name).exists():
+            shutil.copy(OUT_DIR / name, final / name)
+    shutil.copytree(OUT_DIR / "adapter", final / "adapter", dirs_exist_ok=True)
+    for callback in ON_CHECKPOINT:
+        try:
+            callback(final)
+        except Exception as error:
+            print("final model upload failed:", type(error).__name__, str(error)[:200], flush=True)
     probs, speed = predict(classifier, processor, device, holdout_rows)
     ids = np.array(holdout_rows["image_id"].tolist())
     scores = {}
