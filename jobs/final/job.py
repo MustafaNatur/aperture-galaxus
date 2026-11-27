@@ -1931,11 +1931,18 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         if variant not in all_probs:
             raise KeyError(f"best heads {variant} not produced at inference (variants: {sorted(all_probs)})")
         print(f"{r.name}: heads {variant}, {rate:.2f} img/s", flush=True)
+        # Per-dimension member weights (weights.py, fitted on out-of-fold predictions) or a plain average.
+        if os.environ.get("ENSEMBLE_WEIGHTS"):
+            table = json.load(open(os.environ["ENSEMBLE_WEIGHTS"]))["weights"]
+            member = os.environ["ENSEMBLE_NAMES"].split(",")[k]
+            weight = {d: float(table[d][member]) for d in DIMENSIONS}
+        else:
+            weight = {d: 1.0 / len(runs) for d in DIMENSIONS}
         if probs is None:
-            probs = {d: all_probs[variant][d] / len(runs) for d in DIMENSIONS}
+            probs = {d: all_probs[variant][d] * weight[d] for d in DIMENSIONS}
         else:
             for d in DIMENSIONS:
-                probs[d] = probs[d] + all_probs[variant][d] / len(runs)
+                probs[d] = probs[d] + all_probs[variant][d] * weight[d]
         del classifier
         torch.cuda.empty_cache()
     forward_rate = 1.0 / sum(1.0 / r for r in rates)
