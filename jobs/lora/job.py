@@ -19,7 +19,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-DATA = Path("/data/galaxus")
+DATA = Path("/root/galaxus")
 if not (DATA / "train.csv").exists():
     DATA.mkdir(parents=True, exist_ok=True)
     from kaggle.api.kaggle_api_extended import KaggleApi
@@ -891,12 +891,12 @@ from huggingface_hub import HfApi, snapshot_download
 
 RUN_REPO = os.environ.get("RUN_REPO", "mi11ion/aperture-lora-runs")
 RUN_NAME = os.environ.get("RUN_NAME", time.strftime("run-%H%M"))
-model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
+model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/root/apertus8b")
 if os.environ.get("TOKENS_KERNEL"):
     from kaggle.api.kaggle_api_extended import KaggleApi
 
     default_token = os.environ.get("KAGGLE_API_TOKEN", "")
-    tokens_dir = Path("/data/tokens_out")
+    tokens_dir = Path("/root/tokens_out")
     for kernel in os.environ["TOKENS_KERNEL"].split(","):
         owner = kernel.split("/")[0]
         os.environ["KAGGLE_API_TOKEN"] = os.environ.get(f"KAGGLE_TOKEN_{owner.upper()}", default_token)
@@ -916,7 +916,7 @@ if os.environ.get("TOKENS_KERNEL"):
     os.environ["KAGGLE_API_TOKEN"] = default_token
     TOKENS_DIR = str(tokens_dir)
 if os.environ.get("TOKENS_HF"):
-    tokens_dir = Path(TOKENS_DIR) if TOKENS_DIR else Path("/data/tokens_out")
+    tokens_dir = Path(TOKENS_DIR) if TOKENS_DIR else Path("/root/tokens_out")
     for item in os.environ["TOKENS_HF"].split(","):
         repo, token_env = item.split("@")
         snapshot_download(repo, repo_type="dataset", local_dir=str(tokens_dir / repo.replace("/", "_")),

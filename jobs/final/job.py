@@ -21,7 +21,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-DATA = Path("/data/galaxus")
+DATA = Path("/root/galaxus")
 if not (DATA / "train.csv").exists():
     DATA.mkdir(parents=True, exist_ok=True)
     from kaggle.api.kaggle_api_extended import KaggleApi
@@ -1034,8 +1034,8 @@ OUT = Path("/root/final_out")
 OUT.mkdir(parents=True, exist_ok=True)
 started_all = time.time()
 
-model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
-run_dir = Path(snapshot_download(RUN_REPO, allow_patterns=[f"{RUN_NAME}/*"], local_dir="/data/runs")) / RUN_NAME
+model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/root/apertus8b")
+run_dir = Path(snapshot_download(RUN_REPO, allow_patterns=[f"{RUN_NAME}/*"], local_dir="/root/runs")) / RUN_NAME
 if "final" in PARTS:
     final_dir = DATA_DIR / "final"
     if not (final_dir / "final.csv").exists():

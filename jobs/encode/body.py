@@ -5,7 +5,7 @@ SIZE = int(os.environ.get("ENC_SIZE", "512"))
 SLICE = os.environ.get("ENC_SLICE", "train:0:5500")
 REPO = os.environ["TOKENS_REPO"]
 STARTED = time.time()
-model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b",
+model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/root/apertus8b",
                               allow_patterns=["*.json", "*.jinja", "*.txt", "model-vision_tokenizer-model.safetensors", "tokenizer*"])
 import transformers
 

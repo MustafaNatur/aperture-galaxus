@@ -4,11 +4,11 @@ from huggingface_hub import HfApi, snapshot_download
 PARTS = os.environ.get("PARTS", "holdout,train,trainmirror,dev").split(",")
 IMAGE_SIZE_USED = int(os.environ.get("IMAGE_SIZE", "384"))
 FEATS_REPO = os.environ.get("FEATS_REPO", "mi11ion/aperture-feats")
-OUT = Path("/data/feats")
+OUT = Path("/root/feats")
 OUT.mkdir(parents=True, exist_ok=True)
 STARTED = time.time()
 
-model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
+model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/root/apertus8b")
 processor, model = load_apertus(model_dir, "bfloat16")
 train_rows, holdout_rows = frozen_split()
 assert split_hash() == "96b1a7d62230bd00", split_hash()

@@ -18,7 +18,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-DATA = Path("/data/galaxus")
+DATA = Path("/root/galaxus")
 if not (DATA / "train.csv").exists():
     DATA.mkdir(parents=True, exist_ok=True)
     from kaggle.api.kaggle_api_extended import KaggleApi
@@ -31,6 +31,7 @@ if not (DATA / "train.csv").exists():
             z.extractall(DATA)
         archive.unlink()
 os.environ["GALAXUS_DATA"] = str(DATA)
+os.environ.setdefault("GALAXUS_WORK", "/root/work")
 
 
 """Shared data loading, image preparation, frozen holdout split and scoring for the Galaxus challenge.
@@ -66,7 +67,8 @@ def find_data_dir():
 
 
 DATA_DIR = find_data_dir()
-WORK_DIR = Path("/kaggle/working") if Path("/kaggle/working").exists() else REPO_DIR / "data"
+WORK_DIR = Path(os.environ["GALAXUS_WORK"]) if os.environ.get("GALAXUS_WORK") else (
+    Path("/kaggle/working") if Path("/kaggle/working").exists() else REPO_DIR / "data")
 RUNS_DIR = WORK_DIR / "runs"
 SPLIT_FILE = WORK_DIR / "holdout_products.txt"
 
@@ -179,9 +181,12 @@ def score_predictions(rows, answers, label):
         values = metrics[dimension]
         lines.append(f"{dimension:20} {values['f1_macro']:9.3f} {values['f1_weighted']:12.3f} {values['support']:6}")
     text = "\n".join(lines)
-    RUNS_DIR.mkdir(exist_ok=True)
-    with (RUNS_DIR / "scores.log").open("a") as log:
-        log.write(text + "\n\n")
+    try:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        with (RUNS_DIR / "scores.log").open("a") as log:
+            log.write(text + "\n\n")
+    except OSError as error:
+        print("score log not written:", error)
     print(text)
     return metrics
 
@@ -287,11 +292,11 @@ from huggingface_hub import HfApi, snapshot_download
 PARTS = os.environ.get("PARTS", "holdout,train,trainmirror,dev").split(",")
 IMAGE_SIZE_USED = int(os.environ.get("IMAGE_SIZE", "384"))
 FEATS_REPO = os.environ.get("FEATS_REPO", "mi11ion/aperture-feats")
-OUT = Path("/data/feats")
+OUT = Path("/root/feats")
 OUT.mkdir(parents=True, exist_ok=True)
 STARTED = time.time()
 
-model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
+model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/root/apertus8b")
 processor, model = load_apertus(model_dir, "bfloat16")
 train_rows, holdout_rows = frozen_split()
 assert split_hash() == "96b1a7d62230bd00", split_hash()

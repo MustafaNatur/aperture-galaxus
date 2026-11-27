@@ -19,7 +19,7 @@ import sys
 import zipfile
 from pathlib import Path
 
-DATA = Path("/data/galaxus")
+DATA = Path("/root/galaxus")
 if not (DATA / "train.csv").exists():
     DATA.mkdir(parents=True, exist_ok=True)
     from kaggle.api.kaggle_api_extended import KaggleApi
