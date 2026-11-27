@@ -1,12 +1,12 @@
-# Technical report — `project name`, `team name`
+# Technical report — `project name`, aperture
 
 A deeper write-up than the README: what you built, how it works, and what the
 numbers say.
 
 - **Challenge partner:** Digitec Galaxus
-- **Challenge:** `challenge name`
+- **Challenge:** Hack Apertus x Galaxus: product image classification
 - **Event:** On-site Zurich
-- **Team:** `team name` — `member`, `member`, `member`
+- **Team:** aperture — Roman Zhuzhgov, Krishna Patidar, Mustafa Natur
 - **Demo:** `link to video`
 
 ## 1. Summary
