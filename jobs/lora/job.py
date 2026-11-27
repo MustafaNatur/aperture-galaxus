@@ -465,6 +465,13 @@ MIRROR_ALL = os.environ.get("MIRROR_ALL", "0") == "1"
 DINO = os.environ.get("DINO", "")  # e.g. facebook/dinov2-large: a second, self-supervised image encoder (geometry)
 DINO_SIZE = int(os.environ.get("DINO_SIZE", "448"))
 DINO_TRAIN_BLOCKS = int(os.environ.get("DINO_TRAIN_BLOCKS", "0"))
+# DINO_INIT=repo:file loads other weights into the DINOv2 stream, e.g. Orient Anything (a DINOv2-L fine-tuned for
+# object orientation, CC-BY-4.0): "Viglong/Orient-Anything:croplargeEX2/dino_weight.pt", used at DINO_SIZE=224.
+DINO_INIT = os.environ.get("DINO_INIT", "")
+# PAIR_MIRROR: every training batch holds each image and its mirror; a direction head scores g(x) - g(mirror x)
+# (antisymmetric under mirroring by construction) and shifts the left/right perspective logits by it.
+PAIR_MIRROR = os.environ.get("PAIR_MIRROR", "0") == "1"
+PAIR_SINGLE_WEIGHT = float(os.environ.get("PAIR_SINGLE_WEIGHT", "0.3"))
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
@@ -475,7 +482,7 @@ EXTRA_IDS = {}
 
 def configure(config):
     """Restore the input layout a run was trained with (OCR line, SigLIP soft tokens), before building the Classifier."""
-    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS, DINO, DINO_SIZE, DINO_TRAIN_BLOCKS
+    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS, DINO, DINO_SIZE, DINO_TRAIN_BLOCKS, DINO_INIT
     SIGLIP = bool(config.get("siglip"))
     SIGLIP_MODEL = config.get("siglip_model") or SIGLIP_MODEL
     SIGLIP_GRID = int(config.get("siglip_grid") or SIGLIP_GRID)
@@ -485,6 +492,7 @@ def configure(config):
     DINO = config.get("dino") or ""
     DINO_SIZE = int(config.get("dino_size") or DINO_SIZE)
     DINO_TRAIN_BLOCKS = int(config.get("dino_train_blocks") or 0)
+    DINO_INIT = config.get("dino_init") or ""
 
 
 def ocr_text_from_items(items, min_conf=0.3, max_chars=200):
@@ -564,7 +572,19 @@ class VisualAdapter(nn.Module):
 
             self.dino_processor = AutoImageProcessor.from_pretrained(DINO)
             dino_dtype = torch.float32 if DINO_TRAIN_BLOCKS else torch.bfloat16
-            self.dino = AutoModel.from_pretrained(DINO, dtype=dino_dtype).to(device).eval()
+            self.dino = AutoModel.from_pretrained(DINO, dtype=dino_dtype)
+            if DINO_INIT:
+                from huggingface_hub import hf_hub_download
+
+                repo, filename = DINO_INIT.split(":", 1)
+                state = torch.load(hf_hub_download(repo, filename), map_location="cpu")
+                state = {k[len("dinov2."):]: v for k, v in state.items() if k.startswith("dinov2.")}
+                result = self.dino.load_state_dict(state, strict=False)
+                print(f"DINO stream initialised from {DINO_INIT}: {len(state)} tensors, missing {len(result.missing_keys)}, "
+                      f"unexpected {len(result.unexpected_keys)}", flush=True)
+                if len(state) < 100 or len(result.missing_keys) > 2:
+                    raise RuntimeError(f"{DINO_INIT} did not load into {DINO}: {result.missing_keys[:5]}")
+            self.dino = self.dino.to(device).eval()
             for parameter in self.dino.parameters():
                 parameter.requires_grad_(False)
             if DINO_TRAIN_BLOCKS:
@@ -573,10 +593,11 @@ class VisualAdapter(nn.Module):
                         parameter.requires_grad_(True)
                 self.dino_trainable = [n for n, q in self.dino.named_parameters() if q.requires_grad]
             dino_hidden = 4 * self.dino.config.hidden_size
+            self.dino_side = DINO_SIZE // self.dino.config.patch_size  # native patch grid, unshuffled 2x2 below
             self.dino_project = nn.Sequential(nn.LayerNorm(dino_hidden), nn.Linear(dino_hidden, width), nn.GELU(),
                                               nn.Linear(width, width), nn.LayerNorm(width, elementwise_affine=False)).to(device)
             self.dino_gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
-            self.count += 257
+            self.count += (self.dino_side // 2) ** 2 + 1
 
     @staticmethod
     def load(item, side=512):
@@ -625,7 +646,10 @@ class VisualAdapter(nn.Module):
             return soft
         from PIL import Image as PILImage
 
-        squares = [image.resize((DINO_SIZE, DINO_SIZE), PILImage.BICUBIC) for image in images]
+        from PIL import ImageOps
+
+        # Padded to a white square, not squashed: squashing changes apparent angles.
+        squares = [ImageOps.pad(image, (DINO_SIZE, DINO_SIZE), color="white") for image in images]
         dino_pixels = self.dino_processor(images=squares, return_tensors="pt", do_resize=False, do_center_crop=False)["pixel_values"]
         dino_grad = bool(self.dino_trainable) and torch.is_grad_enabled() and self.project.training
         with torch.set_grad_enabled(dino_grad), torch.autocast("cuda", dtype=torch.bfloat16):
@@ -635,7 +659,8 @@ class VisualAdapter(nn.Module):
             cls, patches = hidden[:, :1], hidden[:, 1:]
             side = int(patches.shape[1] ** 0.5)
             grid = patches.transpose(1, 2).reshape(patches.shape[0], -1, side, side)
-            grid = F.adaptive_avg_pool2d(grid, 32) if side != 32 else grid
+            if side != self.dino_side:
+                raise RuntimeError(f"DINO grid {side} != expected {self.dino_side}")
             grid = F.pixel_unshuffle(grid, 2).flatten(2).transpose(1, 2)
             dino_tokens = torch.cat([grid, cls.repeat(1, 1, 4)], dim=1)
         return torch.cat([soft, self.dino_project(dino_tokens) * self.dino_gain], dim=1)
@@ -725,7 +750,7 @@ def training_examples(rows):
             # whose perspective maps to itself (front_head_on, top_down, ...): every human perspective label then
             # comes with its mirror image, which teaches left vs right directly.
             perspective_human = row["perspective_source"] == "human" and row["perspective"] in CLASSES["perspective"]
-            if left_right or (MIRROR_ALL and perspective_human):
+            if not PAIR_MIRROR and (left_right or (MIRROR_ALL and perspective_human)):
                 examples.append((row, True))
         elif TOKENS:
             if left_right and row["image_id"] + "_m" in TOKENS:
@@ -764,6 +789,19 @@ def load_adapter_state(adapter, state):
         adapter.dino_gain.data.copy_(state["dino_gain"])
 
 
+PERSPECTIVE_SWAP = [CLASSES["perspective"].index(MIRRORED_PERSPECTIVES.get(c, c)) for c in CLASSES["perspective"]]
+PERSPECTIVE_SIGN = [1.0 if c.endswith("left") or c == "left_side" else -1.0 if c.endswith("right") or c == "right_side" else 0.0
+                    for c in CLASSES["perspective"]]
+
+
+def equivariant_logits(logits, mirror_logits, direction, mirror_direction):
+    """Perspective logits that are exactly mirror-equivariant: flip-averaged logits plus a signed direction score
+    (g(x) - g(mirror x)) on the left/right classes. Mirroring the input swaps left and right in the output."""
+    sign = torch.tensor(PERSPECTIVE_SIGN, device=logits.device)
+    swap = torch.tensor(PERSPECTIVE_SWAP, device=logits.device)
+    return (logits + mirror_logits[:, swap]) / 2 + (direction - mirror_direction).unsqueeze(1) * sign
+
+
 def backbone(model):
     """The Apertus transformer without lm_head (LoRA layers stay in place): no 131k-vocab projection per token."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
@@ -798,7 +836,9 @@ class Classifier(nn.Module):
                 pooled.bias.zero_()
             self.query_heads.append(query.to(lm_head.device))
             self.pooled_heads.append(pooled.to(lm_head.device))
-        self.heads = nn.ModuleList(list(self.query_heads) + list(self.pooled_heads))
+        self.direction = nn.Linear(2 * width, 1, bias=False).to(lm_head.device)
+        nn.init.zeros_(self.direction.weight)  # starts as a no-op: the equivariant logits equal flip-averaged logits
+        self.heads = nn.ModuleList(list(self.query_heads) + list(self.pooled_heads) + [self.direction])
         rms = backbone(model).get_input_embeddings().weight.detach().float().pow(2).mean().sqrt().item()
         self.adapter = VisualAdapter(width, lm_head.device, rms) if SIGLIP else None
         ADAPTER["count"] = self.adapter.count if self.adapter is not None else 0
@@ -825,7 +865,8 @@ class Classifier(nn.Module):
         weights = mask.unsqueeze(-1).to(hidden.dtype)
         mean_state = (hidden.float() * weights.float()).sum(1) / weights.float().sum(1)
         pooled_state = torch.cat([hidden[rows, length - 1].float(), mean_state], dim=1).to(device)
-        return {"query": query, "pooled": [head(pooled_state) for head in self.pooled_heads]}
+        return {"query": query, "pooled": [head(pooled_state) for head in self.pooled_heads],
+                "direction": self.direction(pooled_state).squeeze(-1)}
 
 
 def token_batch(device, batch, pad_id, tokenizer=None, soft_count=0):
@@ -914,6 +955,9 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
     tta = FLIP_TTA and TOKENS and (NO_VQ or all(r["image_id"] + "_m" in TOKENS for r in records))
     variants = ("query", "pooled") + (("query_flip", "pooled_flip") if tta else ())
     probs = {v: {d: np.zeros((len(records), len(CLASSES[d])), np.float32) for d in DIMENSIONS} for v in variants}
+    n_persp = len(CLASSES["perspective"])
+    raw = {(v, m): np.zeros((len(records), n_persp), np.float32) for v in ("query", "pooled") for m in (False, True)}
+    direction = {m: np.zeros(len(records), np.float32) for m in (False, True)}
     torch.cuda.synchronize()
     started = time.time()
     for start in range(0, len(order), batch_size):
@@ -924,6 +968,8 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
             for variant in ("query", "pooled"):
                 for d, l in zip(DIMENSIONS, logits[variant]):
                     probs[variant + ("_flip" if mirrored else "")][d][index] = F.softmax(l.float(), -1).cpu().numpy()
+                raw[(variant, mirrored)][index] = logits[variant][DIMENSIONS.index("perspective")].float().cpu().numpy()
+            direction[mirrored][index] = logits["direction"].float().cpu().numpy()
     torch.cuda.synchronize()
     seconds = time.time() - started
     print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s ({'cached image tokens, language model only' if TOKENS else 'raw images, includes image encoding'})", flush=True)
@@ -944,6 +990,13 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
                     merged[d] = (probs[variant][d] + flip[d]) / 2
             probs[variant + "_tta"] = merged
         probs["avg_tta"] = {d: (probs["query_tta"][d] + probs["pooled_tta"][d]) / 2 for d in DIMENSIONS}
+        # Equivariant variants: the TTA variant with perspective from the equivariant logits (direction head).
+        for variant in ("query", "pooled"):
+            z = equivariant_logits(torch.from_numpy(raw[(variant, False)]), torch.from_numpy(raw[(variant, True)]),
+                                   torch.from_numpy(direction[False]), torch.from_numpy(direction[True]))
+            eq = dict(probs[variant + "_tta"])
+            eq["perspective"] = F.softmax(z, -1).numpy()
+            probs[variant + "_eq"] = eq
     classifier.train()
     return probs, len(records) / max(seconds, 1e-9)
 
@@ -1033,7 +1086,8 @@ def main(model_dir):
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
                "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
-               "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS},
+               "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS,
+               "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
@@ -1064,7 +1118,8 @@ def main(model_dir):
             checkpoint = OUT_DIR / f"epoch{epoch}"
             model.save_pretrained(checkpoint / "adapter")
             torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
-                        "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, checkpoint / "heads.pt")
+                        "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)},
+                        "direction": classifier.direction.state_dict()}, checkpoint / "heads.pt")
             if classifier.adapter is not None:
                 torch.save(adapter_state(classifier.adapter), checkpoint / "visual_projector.pt")
             json.dump(json.load(open(OUT_DIR / "run_config.json")), open(checkpoint / "run_config.json", "w"), indent=1)
@@ -1082,14 +1137,28 @@ def main(model_dir):
         optimizer.zero_grad(set_to_none=True)
         step_before = step
         for batch_index, batch in enumerate(length_batches(examples, BATCH)):
+            if PAIR_MIRROR:
+                batch = list(batch) + [(row, True) for row, _ in batch]
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             logits = classifier(batch_inputs(processor, device, batch), batch)
             losses = []
+            single_weight = PAIR_SINGLE_WEIGHT if PAIR_MIRROR else 1.0
             for variant in ("query", "pooled"):
                 for k, l in enumerate(logits[variant]):
                     if (y[:, k] >= 0).any():
                         smoothing = PERSPECTIVE_SMOOTHING if DIMENSIONS[k] == "perspective" else 0.0
-                        losses.append(F.cross_entropy(l.float(), y[:, k], ignore_index=-100, label_smoothing=smoothing))
+                        weight = single_weight if DIMENSIONS[k] == "perspective" else 1.0
+                        losses.append(weight * F.cross_entropy(l.float(), y[:, k], ignore_index=-100, label_smoothing=smoothing))
+            if PAIR_MIRROR:
+                half = len(batch) // 2
+                k = DIMENSIONS.index("perspective")
+                yp = y[:half, k]
+                if (yp >= 0).any():
+                    d = logits["direction"].float()
+                    for variant in ("query", "pooled"):
+                        l = logits[variant][k].float()
+                        z = equivariant_logits(l[:half], l[half:], d[:half], d[half:])
+                        losses.append(F.cross_entropy(z, yp, ignore_index=-100, label_smoothing=PERSPECTIVE_SMOOTHING))
             loss = torch.stack(losses).mean() / ACCUM
             loss.backward()
             running.append(loss.item() * ACCUM)
@@ -1111,7 +1180,8 @@ def main(model_dir):
     if classifier.adapter is not None:
         torch.save(adapter_state(classifier.adapter), OUT_DIR / "visual_projector.pt")
     torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
-                "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, OUT_DIR / "heads.pt")
+                "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)},
+                "direction": classifier.direction.state_dict()}, OUT_DIR / "heads.pt")
     probs, speed = predict(classifier, processor, device, holdout_rows)
     ids = np.array(holdout_rows["image_id"].tolist())
     scores = {}

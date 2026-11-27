@@ -23,7 +23,7 @@ from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_tex
 from ocr import make_readers, ocr_rows
 
 
-LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "prompt", "queries")
+LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "dino_init", "prompt", "queries")
 
 
 def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
@@ -103,6 +103,8 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
             head.load_state_dict(state["query"][d])
         for d, head in zip(DIMENSIONS, classifier.pooled_heads):
             head.load_state_dict(state["pooled"][d])
+        if "direction" in state:
+            classifier.direction.load_state_dict(state["direction"])
         if classifier.adapter is not None:
             load_adapter_state(classifier.adapter, torch.load(r / "visual_projector.pt", map_location="cuda:0"))
         all_probs, rate = predict(classifier, processor, torch.device("cuda:0"), rows)
