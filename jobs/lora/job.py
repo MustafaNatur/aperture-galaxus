@@ -771,10 +771,13 @@ model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/d
 if os.environ.get("TOKENS_KERNEL"):
     from kaggle.api.kaggle_api_extended import KaggleApi
 
-    kaggle_api = KaggleApi()
-    kaggle_api.authenticate()
+    default_token = os.environ.get("KAGGLE_API_TOKEN", "")
     tokens_dir = Path("/data/tokens_out")
     for kernel in os.environ["TOKENS_KERNEL"].split(","):
+        owner = kernel.split("/")[0]
+        os.environ["KAGGLE_API_TOKEN"] = os.environ.get(f"KAGGLE_TOKEN_{owner.upper()}", default_token)
+        kaggle_api = KaggleApi()
+        kaggle_api.authenticate()
         for attempt in range(90):
             status = str(kaggle_api.kernels_status(kernel))
             if "COMPLETE" in status.upper():
@@ -786,6 +789,7 @@ if os.environ.get("TOKENS_KERNEL"):
         target = tokens_dir / kernel.split("/")[-1]
         kaggle_api.kernels_output(kernel, path=str(target))
         print(f"{len(list(target.rglob('*.npz')))} token shards from {kernel}", flush=True)
+    os.environ["KAGGLE_API_TOKEN"] = default_token
     TOKENS_DIR = str(tokens_dir)
 main(model_dir)
 api = HfApi()
