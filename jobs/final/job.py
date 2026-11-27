@@ -52,6 +52,7 @@ import random
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from PIL import Image as PillowImage
 from PIL import ImageOps

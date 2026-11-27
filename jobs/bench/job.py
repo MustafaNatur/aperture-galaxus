@@ -49,6 +49,7 @@ import random
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from PIL import Image as PillowImage
 from PIL import ImageOps
@@ -480,16 +481,25 @@ class VisualAdapter(nn.Module):
         self.gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
         self.count = SIGLIP_GRID * SIGLIP_GRID + 1
 
-    def images(self, batch):
+    @staticmethod
+    def load(item, side=512):
         from PIL import Image as PILImage
         from PIL import ImageOps
 
-        out = []
-        for row, mirrored in batch:
-            with PILImage.open(row["image_file"]) as image:
-                rgb = opaque_rgb_on_white(image)
-            out.append(ImageOps.mirror(rgb) if mirrored else rgb)
-        return out
+        row, mirrored = item
+        with PILImage.open(row["image_file"]) as image:
+            image.draft("RGB", (side * 2, side * 2))
+            rgb = opaque_rgb_on_white(image)
+        rgb.thumbnail((side, side), PILImage.BICUBIC)
+        return ImageOps.mirror(rgb) if mirrored else rgb
+
+    def images(self, batch):
+        """Decode and shrink in parallel CPU threads (serial decoding of full-size originals ran at 1.8 img/s)."""
+        if not hasattr(self, "_pool"):
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(16)
+        return list(self._pool.map(self.load, batch))
 
     def forward(self, batch):
         device = self.project[0].weight.device
