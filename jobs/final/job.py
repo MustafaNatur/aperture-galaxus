@@ -550,6 +550,7 @@ from torch import nn
 
 
 SEED = 3407
+TRAIN_SEED = SEED + int(os.environ.get("TRAIN_SEED", "0"))  # training randomness only; data splits stay fixed
 EPOCHS = float(os.environ.get("EPOCHS", "2"))
 LIMIT = int(os.environ.get("LIMIT", "0"))
 IMAGE_SIZE = int(os.environ.get("IMAGE_SIZE", "384"))
@@ -972,7 +973,7 @@ def mirrorable(row):
 
 def synthetic_examples(records):
     """Copies of text-free, human-labelled images with a synthetic overlay; seal-heavy mix (the weakest class)."""
-    rng = random.Random(SEED + 7)
+    rng = random.Random(TRAIN_SEED + 7)
     out = []
     for row in records:
         if not (row["text_classification_source"] == "human" and row["text_classification"] == "none"
@@ -1307,8 +1308,8 @@ def main(model_dir):
     import transformers
     from peft import LoraConfig, get_peft_model
 
-    random.seed(SEED)
-    torch.manual_seed(SEED)
+    random.seed(TRAIN_SEED)
+    torch.manual_seed(TRAIN_SEED)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     train_rows, holdout_rows = frozen_split()
     if TOKENS_DIR:
