@@ -1,0 +1,30 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "torch>=2.6",
+#   "transformers[torch,vision] @ git+https://github.com/swiss-ai/transformers.git@3797303dda74844e3d1f8977ff5518bb91f818b4",
+#   "accelerate",
+#   "peft>=0.15",
+#   "pandas>=2.1",
+#   "pillow",
+#   "numpy",
+#   "kaggle>=2.0",
+#   "six",
+#   "huggingface_hub",
+# ]
+# ///
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+DATA = Path("/data/galaxus")
+if not (DATA / "train.csv").exists():
+    DATA.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, "-m", "kaggle", "competitions", "download", "-c", "hackapertus-galaxus", "-p", str(DATA), "-q"], check=True)
+    for archive in DATA.glob("*.zip"):
+        with zipfile.ZipFile(archive) as z:
+            z.extractall(DATA)
+        archive.unlink()
+os.environ["GALAXUS_DATA"] = str(DATA)
