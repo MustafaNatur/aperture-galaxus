@@ -1531,23 +1531,23 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         import threading
 
         order = sorted(rows.to_dict("records"), key=seq_len)
-        reader = make_readers()[0]
-        ocr_timing = {}
+        workers = int(os.environ.get("OCR_WORKERS", "3"))
+        readers = [make_readers()[0] for _ in range(workers)]  # same settings each; EasyOCR is partly CPU-bound
+        ocr_timing = {"start": time.time()}
 
-        def run_ocr():
-            t1 = time.time()
-            for row in order:
+        def run_ocr(k):
+            for row in order[k::workers]:  # interleaved, so the text arrives roughly in predict order
                 try:
-                    OCR_TEXT[row["image_id"]] = ocr_text_from_items(ocr_image(reader, row["image_file"]))
+                    OCR_TEXT[row["image_id"]] = ocr_text_from_items(ocr_image(readers[k], row["image_file"]))
                 except Exception as error:
                     OCR_TEXT[row["image_id"]] = ""
                     print(row["image_id"], "OCR failed:", type(error).__name__, str(error)[:100], flush=True)
-            ocr_timing["seconds"] = time.time() - t1
-            print(f"OCR on {len(order)} images in {ocr_timing['seconds']:.0f}s (background)", flush=True)
 
         OCR_LIVE["on"] = True
-        ocr_thread = threading.Thread(target=run_ocr, daemon=True)
-        ocr_thread.start()
+        ocr_threads = [threading.Thread(target=run_ocr, args=(k,), daemon=True) for k in range(workers)]
+        for t in ocr_threads:
+            t.start()
+        ocr_thread = ocr_threads
     infer_tta = os.environ.get("INFER_TTA", "1") != "0"
     set_flip_tta(infer_tta)
     del vision_tokenizer
@@ -1594,9 +1594,11 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         torch.cuda.empty_cache()
     forward_rate = 1.0 / sum(1.0 / r for r in rates)
     if ocr_thread is not None:
-        ocr_thread.join()
+        for t in ocr_thread:
+            t.join()
         OCR_LIVE["on"] = False
-        ocr_seconds = ocr_timing.get("seconds", 0.0)
+        ocr_seconds = time.time() - ocr_timing["start"]
+        print(f"OCR on {len(rows)} images finished {ocr_seconds:.0f}s after start ({len(ocr_thread)} workers, background)", flush=True)
 
     # Post-processing: an explicit file, else the run's own (single run), else raw argmax for an ensemble.
     if postproc:
