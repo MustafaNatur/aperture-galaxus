@@ -16,6 +16,29 @@ NO_PERSON_SUBJECTS = {"accessories", "logo", "placeholder", "energy_label"}
 FOOD_CATEGORY = "Beauty & Supermarket"
 
 
+def product_pool(probs, product_ids, weights):
+    """Blend each image's probabilities with the mean of the OTHER images of the same product (log-linear, weight w
+    per dimension). Images of one product share packaging and text language; w is fitted by cross-fit, 0 = off."""
+    out = {d: probs[d].copy() for d in DIMENSIONS}
+    groups = {}
+    for i, pid in enumerate(product_ids):
+        groups.setdefault(pid, []).append(i)
+    for d in DIMENSIONS:
+        w = float(weights.get(d, 0.0))
+        if w == 0.0:
+            continue
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            block = probs[d][members]
+            total = block.sum(0)
+            for k, i in enumerate(members):
+                others = (total - block[k]) / (len(members) - 1)
+                mixed = np.exp(np.log(block[k] + 1e-9) + w * np.log(others + 1e-9))
+                out[d][i] = mixed / mixed.sum()
+    return out
+
+
 def constrain(probs, categories):
     """Soft constraints: nutritional_info outside Beauty & Supermarket (0/9,121 human cells in train); text_language
     none under nutritional_info (0/565); a person on accessories/logo/placeholder/energy_label (0 in train)."""
@@ -43,8 +66,10 @@ def scores(probs, config):
     return out
 
 
-def finalize(ids, probs, categories, config):
-    """{image_id: {dimension: class}} with the configured constraints and adjustment."""
+def finalize(ids, probs, categories, config, product_ids=None):
+    """{image_id: {dimension: class}} with the configured product pooling, constraints and adjustment."""
+    if config.get("pool") and product_ids is not None:
+        probs = product_pool(probs, product_ids, config["pool"])
     if config.get("constraints"):
         probs = constrain(probs, categories)
     s = scores(probs, config)

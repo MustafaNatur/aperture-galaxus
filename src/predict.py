@@ -77,7 +77,7 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     config = json.load(open(run / "postproc.json")) if (run / "postproc.json").exists() else {"constraints": False, "method": "raw"}
     print("post-processing:", {k: config.get(k) for k in ("method", "constraints")}, flush=True)
     np.savez(out / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)
-    answers = finalize(rows["image_id"].tolist(), probs, rows["category"].tolist(), config)
+    answers = finalize(rows["image_id"].tolist(), probs, rows["category"].tolist(), config, rows["product_id"].tolist())
     with open(out / f"{part}.jsonl", "w") as handle:
         for image_id, answer in answers.items():
             handle.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")

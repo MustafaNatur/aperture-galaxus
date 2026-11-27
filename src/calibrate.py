@@ -17,7 +17,7 @@ from sklearn.model_selection import GroupKFold
 
 from common import CLASSES, DATA_DIR, DIMENSIONS, frozen_split, read_part, score_predictions
 from heads import human_targets, tune_bias
-from postprocess import constrain, finalize
+from postprocess import constrain, finalize, product_pool
 
 
 def class_priors(train_rows):
@@ -52,6 +52,30 @@ def fit_taus(rows, probs, priors, index, grid=np.linspace(0, 1.5, 16)):
         scores = [f1_score(y[keep], (np.log(probs[d][keep] + 1e-9) - t * np.log(priors[d])).argmax(1), average="macro", labels=labels) for t in grid]
         taus[d] = float(grid[int(np.argmax(scores))])
     return taus
+
+
+def fit_pool(rows, probs, index, grid=(0.0, 0.25, 0.5, 1.0)):
+    """Per-dimension product-pooling weight, chosen for macro F1 on the given rows (groups stay inside a fold)."""
+    from sklearn.metrics import f1_score
+
+    pids = rows["product_id"].tolist()
+    sub_rows = rows.iloc[index].reset_index(drop=True)
+    sub = {d: probs[d][index] for d in DIMENSIONS}
+    weights = {}
+    for d in DIMENSIONS:
+        mask, y = human_targets(sub_rows, d)
+        if mask.sum() == 0:
+            weights[d] = 0.0
+            continue
+        labels = sorted(set(y[mask].tolist()))
+        best_w, best = 0.0, -1.0
+        for w in grid:
+            pooled = product_pool({d: sub[d], **{o: sub[o] for o in DIMENSIONS if o != d}}, [pids[i] for i in index], {d: w})[d]
+            score = f1_score(y[mask], pooled[mask].argmax(1), average="macro", labels=labels)
+            if score > best + 1e-9:
+                best_w, best = w, score
+        weights[d] = best_w
+    return weights
 
 
 def load_probs(path):
@@ -97,11 +121,15 @@ def main():
     categories = rows["category"].tolist()
     folds = list(GroupKFold(2).split(rows, groups=rows["product_id"]))
     results = {}
-    for constraints in (False, True):
-        source = constrain(probs, categories) if constraints else probs
+    pids = rows["product_id"].tolist()
+    fold_pool = {k: fit_pool(rows, probs, fit_index) for k, (fit_index, _) in enumerate(folds)}
+    for pool in (False, True):
+      for constraints in (False, True):
         for method in ("raw", "bias", "tau"):
             answers = {}
-            for fit_index, eval_index in folds:
+            for k, (fit_index, eval_index) in enumerate(folds):
+                pooled = product_pool(probs, pids, fold_pool[k]) if pool else probs
+                source = constrain(pooled, categories) if constraints else pooled
                 config = {"constraints": False, "method": method, "priors": {d: priors[d].tolist() for d in DIMENSIONS}}
                 if method == "bias":
                     config["biases"] = {d: v.tolist() for d, v in fit_biases(rows, source, fit_index).items()}
@@ -109,15 +137,17 @@ def main():
                     config["taus"] = fit_taus(rows, source, priors, fit_index)
                 sub = {d: source[d][eval_index] for d in DIMENSIONS}
                 answers.update(finalize([ids[i] for i in eval_index], sub, [categories[i] for i in eval_index], config))
-            label = f"{method}{' + constraints' if constraints else ''}"
+            label = f"{method}{' + constraints' if constraints else ''}{' + product pooling' if pool else ''}"
             metrics = score_predictions(rows, answers, f"{tag} {label}, 2-fold cross-fitted on holdout (honest)")
-            results[(constraints, method)] = metrics["overall"]["f1_macro"]
-    (constraints, method), best = max(results.items(), key=lambda kv: kv[1])
-    print("cross-fitted macro-F1:", {f"{m}{'+c' if c else ''}": round(v, 4) for (c, m), v in results.items()})
-    print(f"chosen: method={method}, constraints={constraints} ({best:.4f})")
-    source = constrain(probs, categories) if constraints else probs
-    config = {"constraints": constraints, "method": method, "priors": {d: priors[d].tolist() for d in DIMENSIONS},
-              "crossfit_macro_f1": {f"{m}{'+c' if c else ''}": v for (c, m), v in results.items()}}
+            results[(pool, constraints, method)] = metrics["overall"]["f1_macro"]
+    (pool, constraints, method), best = max(results.items(), key=lambda kv: kv[1])
+    print("cross-fitted macro-F1:", {f"{m}{'+c' if c else ''}{'+p' if p else ''}": round(v, 4) for (p, c, m), v in results.items()})
+    print(f"chosen: method={method}, constraints={constraints}, product pooling={pool} ({best:.4f})")
+    pool_weights = fit_pool(rows, probs, np.arange(len(rows))) if pool else {}
+    pooled = product_pool(probs, pids, pool_weights) if pool else probs
+    source = constrain(pooled, categories) if constraints else pooled
+    config = {"constraints": constraints, "method": method, "pool": pool_weights, "priors": {d: priors[d].tolist() for d in DIMENSIONS},
+              "crossfit_macro_f1": {f"{m}{'+c' if c else ''}{'+p' if p else ''}": v for (p, c, m), v in results.items()}}
     if method == "bias":
         config["biases"] = {d: v.tolist() for d, v in fit_biases(rows, source, np.arange(len(rows))).items()}
     if method == "tau":
@@ -129,9 +159,9 @@ def main():
         if path.exists():
             part_ids, part_probs = load_probs(path)
             csv = DATA_DIR / "dev.csv" if part == "dev" else DATA_DIR / "final" / "final.csv"
-            cats = read_part(csv).set_index("image_id").loc[part_ids, "category"].tolist()
+            meta = read_part(csv).set_index("image_id").loc[part_ids]
             with open(run / f"{part}_calibrated.jsonl", "w") as out:
-                for image_id, answer in finalize(part_ids, part_probs, cats, config).items():
+                for image_id, answer in finalize(part_ids, part_probs, meta["category"].tolist(), config, meta["product_id"].tolist()).items():
                     out.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")
             print(f"wrote {run / f'{part}_calibrated.jsonl'}")
 
