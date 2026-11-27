@@ -23,7 +23,7 @@ from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_tex
 from ocr import make_readers, ocr_rows
 
 
-LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "dino_init", "prompt", "queries")
+LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "dino_init", "soft_grid", "prompt", "queries")
 
 
 def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):

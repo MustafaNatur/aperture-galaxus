@@ -458,6 +458,10 @@ SIGLIP = os.environ.get("SIGLIP", "0") == "1"
 SIGLIP_MODEL = os.environ.get("SIGLIP_MODEL", "google/siglip2-so400m-patch16-512")
 SIGLIP_GRID = int(os.environ.get("SIGLIP_GRID", "6"))
 SIGLIP_DENSE = os.environ.get("SIGLIP_DENSE", "0") == "1"
+# Dense soft tokens per side for each image stream: 16 -> 256 tokens (2x2 unshuffle of a 32x32 grid); 8 -> 64 tokens
+# (2x2 average, then 2x2 unshuffle): a ~2.5x shorter Apertus sequence, the main inference-cost lever.
+SOFT_GRID = int(os.environ.get("SOFT_GRID", "16"))
+PROFILE = {"images": 0.0, "encoders": 0.0}
 NO_VQ = os.environ.get("NO_VQ", "0") == "1"
 SIGLIP_TRAIN_BLOCKS = int(os.environ.get("SIGLIP_TRAIN_BLOCKS", "0"))
 LR_SIGLIP = float(os.environ.get("LR_SIGLIP", "2e-5"))
@@ -488,11 +492,12 @@ EXTRA_IDS = {}
 
 def configure(config):
     """Restore the input layout a run was trained with (OCR line, SigLIP soft tokens), before building the Classifier."""
-    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS, DINO, DINO_SIZE, DINO_TRAIN_BLOCKS, DINO_INIT
+    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS, DINO, DINO_SIZE, DINO_TRAIN_BLOCKS, DINO_INIT, SOFT_GRID
     SIGLIP = bool(config.get("siglip"))
     SIGLIP_MODEL = config.get("siglip_model") or SIGLIP_MODEL
     SIGLIP_GRID = int(config.get("siglip_grid") or SIGLIP_GRID)
     SIGLIP_DENSE = bool(config.get("siglip_dense"))
+    SOFT_GRID = int(config.get("soft_grid") or 16)
     NO_VQ = bool(config.get("no_vq"))
     SIGLIP_TRAIN_BLOCKS = int(config.get("siglip_train_blocks") or 0)
     DINO = config.get("dino") or ""
@@ -569,7 +574,7 @@ class VisualAdapter(nn.Module):
         self.project = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, width), nn.GELU(), nn.Linear(width, width),
                                      nn.LayerNorm(width, elementwise_affine=False)).to(device)
         self.gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
-        self.count = (256 if SIGLIP_DENSE else SIGLIP_GRID * SIGLIP_GRID) + 1
+        self.count = (SOFT_GRID * SOFT_GRID if SIGLIP_DENSE else SIGLIP_GRID * SIGLIP_GRID) + 1
         self.dino, self.dino_trainable = None, []
         if DINO:
             # Second stream: DINOv2 (self-supervised, no captions) keeps geometry and orientation that SigLIP's
@@ -612,7 +617,8 @@ class VisualAdapter(nn.Module):
             self.dino_project = nn.Sequential(nn.LayerNorm(dino_hidden), nn.Linear(dino_hidden, width), nn.GELU(),
                                               nn.Linear(width, width), nn.LayerNorm(width, elementwise_affine=False)).to(device)
             self.dino_gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
-            self.count += (self.dino_side // 2) ** 2 + 1
+            self.dino_grid = min(SOFT_GRID, self.dino_side // 2)
+            self.count += self.dino_grid ** 2 + 1
 
     @staticmethod
     def decode(path, side=512):
@@ -642,8 +648,12 @@ class VisualAdapter(nn.Module):
 
     def forward(self, batch):
         device = self.project[0].weight.device
+        t0 = time.time()
         images = self.images(batch)
         pixels = self.processor.image_processor(images=images, return_tensors="pt")["pixel_values"]
+        PROFILE["images"] += time.time() - t0
+        torch.cuda.synchronize()
+        t1 = time.time()
         grad = bool(self.trainable) and torch.is_grad_enabled() and self.project.training
         with torch.set_grad_enabled(grad), torch.autocast("cuda", dtype=torch.bfloat16):
             out = self.encoder(pixel_values=pixels.to(device, next(self.encoder.parameters()).dtype))
@@ -653,7 +663,7 @@ class VisualAdapter(nn.Module):
             grid = patches.transpose(1, 2).reshape(patches.shape[0], -1, side, side).float()
             pooled = out.pooler_output.float().unsqueeze(1)
             if SIGLIP_DENSE:
-                grid = F.adaptive_avg_pool2d(grid, 32) if side != 32 else grid
+                grid = F.adaptive_avg_pool2d(grid, 2 * SOFT_GRID) if side != 2 * SOFT_GRID else grid
                 grid = F.pixel_unshuffle(grid, 2).flatten(2).transpose(1, 2)
                 pooled = pooled.repeat(1, 1, 4)
             else:
@@ -661,6 +671,8 @@ class VisualAdapter(nn.Module):
             tokens = torch.cat([grid, pooled], dim=1)
         soft = self.project(tokens) * self.gain
         if self.dino is None:
+            torch.cuda.synchronize()
+            PROFILE["encoders"] += time.time() - t1
             return soft
         from PIL import Image as PILImage
 
@@ -679,9 +691,14 @@ class VisualAdapter(nn.Module):
             grid = patches.transpose(1, 2).reshape(patches.shape[0], -1, side, side)
             if side != self.dino_side:
                 raise RuntimeError(f"DINO grid {side} != expected {self.dino_side}")
+            if side != 2 * self.dino_grid:
+                grid = F.adaptive_avg_pool2d(grid, 2 * self.dino_grid)
             grid = F.pixel_unshuffle(grid, 2).flatten(2).transpose(1, 2)
             dino_tokens = torch.cat([grid, cls.repeat(1, 1, 4)], dim=1)
-        return torch.cat([soft, self.dino_project(dino_tokens) * self.dino_gain], dim=1)
+        out = torch.cat([soft, self.dino_project(dino_tokens) * self.dino_gain], dim=1)
+        torch.cuda.synchronize()
+        PROFILE["encoders"] += time.time() - t1
+        return out
 SUFFIX = {"ids": None, "ends": None}
 
 
@@ -1001,6 +1018,7 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
     raw = {(v, m): np.zeros((len(records), n_persp), np.float32) for v in ("query", "pooled") for m in (False, True)}
     direction = {m: np.zeros(len(records), np.float32) for m in (False, True)}
     torch.cuda.synchronize()
+    PROFILE.update(images=0.0, encoders=0.0)
     started = time.time()
     for start in range(0, len(order), batch_size):
         index = order[start : start + batch_size]
@@ -1016,6 +1034,10 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
             direction[mirrored][index] = logits["direction"][part].float().cpu().numpy()
     torch.cuda.synchronize()
     seconds = time.time() - started
+    if classifier.adapter is not None:
+        language = seconds - PROFILE["images"] - PROFILE["encoders"]
+        print(f"time split: image decode+preprocess {PROFILE['images']:.0f}s, image encoders {PROFILE['encoders']:.0f}s, "
+              f"Apertus forward and heads {language:.0f}s", flush=True)
     print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s ({'cached image tokens, language model only' if TOKENS else 'raw images, includes image encoding'})", flush=True)
     probs["avg"] = {d: (probs["query"][d] + probs["pooled"][d]) / 2 for d in DIMENSIONS}
     if tta:
@@ -1128,7 +1150,7 @@ def main(model_dir):
                "batch": BATCH, "accum": ACCUM, "perspective_smoothing": PERSPECTIVE_SMOOTHING, "prompt": PROMPT,
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
-               "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
+               "siglip_dense": SIGLIP_DENSE, "soft_grid": SOFT_GRID, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
                "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS,
                "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT,
