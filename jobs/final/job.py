@@ -485,6 +485,7 @@ PSEUDO_FILE = os.environ.get("PSEUDO_FILE", "")
 PSEUDO_WEIGHT = float(os.environ.get("PSEUDO_WEIGHT", "0.5"))
 PSEUDO_MIN_CONF = float(os.environ.get("PSEUDO_MIN_CONF", "0.5"))
 PSEUDO = {}
+EPOCH_EVAL = os.environ.get("EPOCH_EVAL", "1") == "1"  # score the holdout after every epoch (0: only at the end)
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
@@ -1209,7 +1210,7 @@ def main(model_dir):
                     callback(checkpoint)
                 except Exception as error:
                     print("checkpoint callback failed:", type(error).__name__, str(error)[:200], flush=True)
-            p_epoch, _ = predict(classifier, processor, device, holdout_rows)
+            p_epoch, _ = predict(classifier, processor, device, holdout_rows) if EPOCH_EVAL else ({}, 0)
             for variant in p_epoch:
                 score_predictions(holdout_rows, answers_from(holdout_rows, p_epoch[variant]),
                                   f"lora after epoch {epoch} of {EPOCHS} heads={variant} img{IMAGE_SIZE} lr{LR_LORA}")
