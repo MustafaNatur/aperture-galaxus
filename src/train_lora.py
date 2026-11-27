@@ -172,6 +172,15 @@ class VisualAdapter(nn.Module):
                 repo, filename = DINO_INIT.split(":", 1)
                 state = torch.load(hf_hub_download(repo, filename), map_location="cpu")
                 state = {k[len("dinov2."):]: v for k, v in state.items() if k.startswith("dinov2.")}
+                own = self.dino.state_dict()
+                missing = [k for k in own if k not in state]
+                unexpected = [k for k in state if k not in own]
+                if missing and len(missing) == len(unexpected) and all(
+                        own[m].shape == state[u].shape for m, u in zip(missing, unexpected)):
+                    # Same architecture, keys renamed between transformers versions: pair them in order, by shape.
+                    for m, u in zip(missing, unexpected):
+                        state[m] = state.pop(u)
+                    print(f"DINO_INIT: remapped {len(missing)} renamed keys by shape", flush=True)
                 result = self.dino.load_state_dict(state, strict=False)
                 print(f"DINO stream initialised from {DINO_INIT}: {len(state)} tensors, missing {len(result.missing_keys)}, "
                       f"unexpected {len(result.unexpected_keys)}", flush=True)
@@ -720,7 +729,7 @@ def main(model_dir):
         dev_records = [dict(r, pseudo=True) for r in dev.to_dict("records")]
         examples += [(r, False) for r in dev_records]
         if MIRROR_ALL and not PAIR_MIRROR:
-            examples += [(r, True) for r in dev_records]
+            examples += [(r, True) for r in dev_records if NO_VQ or r["image_id"] + "_m" in TOKENS]
         print(f"self-training: {len(dev_records)} dev images with teacher soft targets (weight {PSEUDO_WEIGHT}, "
               f"min confidence {PSEUDO_MIN_CONF})", flush=True)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
