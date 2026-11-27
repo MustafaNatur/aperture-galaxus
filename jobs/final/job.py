@@ -1508,18 +1508,18 @@ def collect_ocr(processes, files, sink, to_text):
     import json
     import time
 
-    handles = [open(f) for f in files]
+    handles = [open(f, "rb") for f in files]  # binary: byte offsets are exact, so a half-written line is re-read whole
     while True:
         alive = any(p.poll() is None for p in processes)
         got = False
         for handle in handles:
             while True:
+                position = handle.tell()
                 line = handle.readline()
-                if not line or not line.endswith("\n"):
-                    if line:
-                        handle.seek(handle.tell() - len(line))
+                if not line.endswith(b"\n"):
+                    handle.seek(position)
                     break
-                image_id, items = json.loads(line)
+                image_id, items = json.loads(line.decode("utf-8"))
                 sink[image_id] = to_text(items)
                 got = True
         if not alive and not got:
