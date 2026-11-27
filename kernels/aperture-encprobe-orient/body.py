@@ -33,9 +33,20 @@ for g in range(gpus):
 from huggingface_hub import hf_hub_download
 sd = torch.load(hf_hub_download(*INIT), map_location="cpu")
 sd = {k[len("dinov2."):]: v for k, v in sd.items() if k.startswith("dinov2.")}
+own = models[0].state_dict()
+missing = [k for k in own if k not in sd]
+unexpected = [k for k in sd if k not in own]
+print("missing e.g.", missing[:4], "| unexpected e.g.", unexpected[:4], flush=True)
+if missing:
+    # Same architecture, renamed keys (transformers versions): pair them in order, requiring identical shapes.
+    assert len(missing) == len(unexpected), (len(missing), len(unexpected))
+    for m_key, u_key in zip(missing, unexpected):
+        assert own[m_key].shape == sd[u_key].shape, (m_key, u_key, own[m_key].shape, sd[u_key].shape)
+        sd[m_key] = sd.pop(u_key)
 for m in models:
     result = m.load_state_dict({k: v.to(torch.float16) for k, v in sd.items()}, strict=False)
 print("Orient Anything weights:", len(sd), "tensors; missing", len(result.missing_keys), "unexpected", len(result.unexpected_keys), flush=True)
+assert not result.missing_keys, result.missing_keys[:5]
 print("loaded", round(time.time() - STARTED), flush=True)
 
 
