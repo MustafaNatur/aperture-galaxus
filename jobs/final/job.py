@@ -1603,7 +1603,8 @@ model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/r
 run_dirs = []
 for k, item in enumerate(RUNS):
     path, _, token_env = item.partition("@")
-    repo, name = path.rsplit("/", 1)
+    parts = path.split("/")
+    repo, name = "/".join(parts[:2]), "/".join(parts[2:])  # owner/repo, then the run folder (may be nested: run/epoch1)
     local = Path(snapshot_download(repo, allow_patterns=[f"{name}/*"], local_dir=f"/root/runs/{k}",
                                    token=os.environ.get(token_env) if token_env else None)) / name
     run_dirs.append(local)
