@@ -428,6 +428,9 @@ OCR_DIR = os.environ.get("OCR_DIR", "")
 SIGLIP = os.environ.get("SIGLIP", "0") == "1"
 SIGLIP_MODEL = os.environ.get("SIGLIP_MODEL", "google/siglip2-so400m-patch16-512")
 SIGLIP_GRID = int(os.environ.get("SIGLIP_GRID", "6"))
+SIGLIP_DENSE = os.environ.get("SIGLIP_DENSE", "0") == "1"
+NO_VQ = os.environ.get("NO_VQ", "0") == "1"
+IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 OCR_TEXT = {}
 EXTRA_IDS = {}
@@ -435,10 +438,12 @@ EXTRA_IDS = {}
 
 def configure(config):
     """Restore the input layout a run was trained with (OCR line, SigLIP soft tokens), before building the Classifier."""
-    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID
+    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ
     SIGLIP = bool(config.get("siglip"))
     SIGLIP_MODEL = config.get("siglip_model") or SIGLIP_MODEL
     SIGLIP_GRID = int(config.get("siglip_grid") or SIGLIP_GRID)
+    SIGLIP_DENSE = bool(config.get("siglip_dense"))
+    NO_VQ = bool(config.get("no_vq"))
 
 
 def ocr_text_from_items(items, min_conf=0.3, max_chars=200):
@@ -478,10 +483,15 @@ class VisualAdapter(nn.Module):
         for parameter in self.encoder.parameters():
             parameter.requires_grad_(False)
         hidden = self.encoder.config.hidden_size
-        self.project = nn.Sequential(nn.Linear(hidden, width), nn.GELU(), nn.Linear(width, width),
+        if SIGLIP_DENSE:
+            # 32x32 patch grid -> 2x2 pixel-unshuffle -> 16x16 tokens of 4*hidden (InternVL/Idefics3 style): keeps
+            # fine detail (small text, orientation cues) that a 6x6 average pool erases. The pooled token keeps 4*hidden
+            # width by repetition so one projector serves both.
+            hidden = 4 * hidden
+        self.project = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, width), nn.GELU(), nn.Linear(width, width),
                                      nn.LayerNorm(width, elementwise_affine=False)).to(device)
         self.gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
-        self.count = SIGLIP_GRID * SIGLIP_GRID + 1
+        self.count = (256 if SIGLIP_DENSE else SIGLIP_GRID * SIGLIP_GRID) + 1
 
     @staticmethod
     def load(item, side=512):
@@ -511,8 +521,14 @@ class VisualAdapter(nn.Module):
             patches = out.last_hidden_state
             side = int(patches.shape[1] ** 0.5)
             grid = patches.transpose(1, 2).reshape(patches.shape[0], -1, side, side).float()
-            grid = F.adaptive_avg_pool2d(grid, SIGLIP_GRID).flatten(2).transpose(1, 2)
-            tokens = torch.cat([grid, out.pooler_output.float().unsqueeze(1)], dim=1)
+            pooled = out.pooler_output.float().unsqueeze(1)
+            if SIGLIP_DENSE:
+                grid = F.adaptive_avg_pool2d(grid, 32) if side != 32 else grid
+                grid = F.pixel_unshuffle(grid, 2).flatten(2).transpose(1, 2)
+                pooled = pooled.repeat(1, 1, 4)
+            else:
+                grid = F.adaptive_avg_pool2d(grid, SIGLIP_GRID).flatten(2).transpose(1, 2)
+            tokens = torch.cat([grid, pooled], dim=1)
         return self.project(tokens) * self.gain
 SUFFIX = {"ids": None, "ends": None}
 
@@ -526,6 +542,20 @@ def build_suffix(tokenizer):
     SUFFIX["ids"], SUFFIX["ends"] = np.array(ids, dtype=np.int64), ends
 TOKENS = {}
 ADAPTER = {"count": 0}
+
+
+def set_image_span(tokenizer):
+    IMAGE_SPAN["boi"] = tokenizer.convert_tokens_to_ids("<|img_start|>")
+    IMAGE_SPAN["eoi"] = tokenizer.convert_tokens_to_ids("<|img_end|>")
+
+
+def split_image_span(ids):
+    """(prefix ending with <|img_start|>, rest starting with <|img_end|>): the VQ codes, the H*W header and the row
+    separators in between are dropped, so the SigLIP soft tokens take the image's place (NO_VQ)."""
+    ids = np.asarray(ids)
+    start = int(np.flatnonzero(ids == IMAGE_SPAN["boi"])[0])
+    end = int(np.flatnonzero(ids == IMAGE_SPAN["eoi"])[-1])
+    return ids[: start + 1], ids[end:]
 
 
 def context(row):
@@ -581,7 +611,10 @@ def training_examples(rows):
         repeat = min(MAX_REPEATS, max(1, math.ceil(RARE_TARGET / rarest)))
         examples += [(row, False)] * repeat
         left_right = row["perspective_source"] == "human" and row["perspective"] in MIRRORED_PERSPECTIVES
-        if TOKENS:
+        if NO_VQ:
+            if left_right:
+                examples.append((row, True))
+        elif TOKENS:
             if left_right and row["image_id"] + "_m" in TOKENS:
                 examples.append((row, True))
         elif mirrorable(row):
@@ -658,8 +691,13 @@ def token_batch(device, batch, pad_id, tokenizer=None, soft_count=0):
     Layout per row: cached prompt | OCR line (optional) | soft visual slots (optional) | dimension queries."""
     seqs, soft_pos = [], []
     for row, mirrored in batch:
-        head = np.concatenate([TOKENS[row["image_id"] + ("_m" if mirrored else "")],
-                               extra_ids(tokenizer, row["image_id"], mirrored) if tokenizer is not None else np.zeros(0, np.int64)])
+        ocr = extra_ids(tokenizer, row["image_id"], mirrored) if tokenizer is not None else np.zeros(0, np.int64)
+        if NO_VQ:
+            before, after = split_image_span(TOKENS[row["image_id"]])
+            soft_pos.append(len(before))
+            seqs.append(np.concatenate([before, np.full(soft_count, pad_id, dtype=np.int64), after, ocr, SUFFIX["ids"]]).astype(np.int64))
+            continue
+        head = np.concatenate([TOKENS[row["image_id"] + ("_m" if mirrored else "")], ocr])
         soft_pos.append(len(head))
         seqs.append(np.concatenate([head, np.full(soft_count, pad_id, dtype=np.int64), SUFFIX["ids"]]))
     width = max(len(s) for s in seqs)
@@ -705,6 +743,8 @@ def batch_inputs(processor, device, batch, image_dir="/tmp/train_imgs"):
 
 
 def seq_len(row, mirrored=False):
+    if NO_VQ:
+        return len(TOKENS[row["image_id"]]) if row["image_id"] in TOKENS else 0
     key = row["image_id"] + ("_m" if mirrored else "")
     return len(TOKENS[key]) if key in TOKENS else 0
 
@@ -802,6 +842,8 @@ def main(model_dir):
     model_class = getattr(transformers, "AutoModelForMultimodalLM", None) or transformers.AutoModelForImageTextToText
     processor = transformers.AutoProcessor.from_pretrained(model_dir)
     build_suffix(processor.tokenizer)
+    set_image_span(processor.tokenizer)
+    assert not NO_VQ or (SIGLIP and TOKENS), "NO_VQ needs SIGLIP=1 and cached prompt tokens"
     if OCR_DIR:
         load_ocr(OCR_DIR)
     print("dimension queries appended after the prompt:", repr(processor.tokenizer.decode(SUFFIX["ids"])), flush=True)
@@ -827,7 +869,8 @@ def main(model_dir):
     json.dump({"image_size": IMAGE_SIZE, "lora_r": LORA_R, "lr_lora": LR_LORA, "lr_head": LR_HEAD, "epochs": EPOCHS,
                "batch": BATCH, "accum": ACCUM, "perspective_smoothing": PERSPECTIVE_SMOOTHING, "prompt": PROMPT,
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
-               "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID},
+               "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
+               "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
@@ -939,6 +982,29 @@ NO_PERSON_SUBJECTS = {"accessories", "logo", "placeholder", "energy_label"}
 FOOD_CATEGORY = "Beauty & Supermarket"
 
 
+def product_pool(probs, product_ids, weights):
+    """Blend each image's probabilities with the mean of the OTHER images of the same product (log-linear, weight w
+    per dimension). Images of one product share packaging and text language; w is fitted by cross-fit, 0 = off."""
+    out = {d: probs[d].copy() for d in DIMENSIONS}
+    groups = {}
+    for i, pid in enumerate(product_ids):
+        groups.setdefault(pid, []).append(i)
+    for d in DIMENSIONS:
+        w = float(weights.get(d, 0.0))
+        if w == 0.0:
+            continue
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            block = probs[d][members]
+            total = block.sum(0)
+            for k, i in enumerate(members):
+                others = (total - block[k]) / (len(members) - 1)
+                mixed = np.exp(np.log(block[k] + 1e-9) + w * np.log(others + 1e-9))
+                out[d][i] = mixed / mixed.sum()
+    return out
+
+
 def constrain(probs, categories):
     """Soft constraints: nutritional_info outside Beauty & Supermarket (0/9,121 human cells in train); text_language
     none under nutritional_info (0/565); a person on accessories/logo/placeholder/energy_label (0 in train)."""
@@ -966,8 +1032,10 @@ def scores(probs, config):
     return out
 
 
-def finalize(ids, probs, categories, config):
-    """{image_id: {dimension: class}} with the configured constraints and adjustment."""
+def finalize(ids, probs, categories, config, product_ids=None):
+    """{image_id: {dimension: class}} with the configured product pooling, constraints and adjustment."""
+    if config.get("pool") and product_ids is not None:
+        probs = product_pool(probs, product_ids, config["pool"])
     if config.get("constraints"):
         probs = constrain(probs, categories)
     s = scores(probs, config)
@@ -1062,13 +1130,27 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     rows = read_part(csv)
     part = Path(csv).stem
     started = time.time()
-    vision_tokenizer, config = load_vision_tokenizer(model_dir, "cuda:0")
     processor = transformers.AutoProcessor.from_pretrained(model_dir)
+    set_image_span(processor.tokenizer)
     t0 = time.time()
-    for row in rows.to_dict("records"):
-        path = "/tmp/predict_img.jpg"
-        open(path, "wb").write(prepared_jpeg(row["image_file"], image_size=image_size))
-        TOKENS[row["image_id"]] = encode_row(processor, vision_tokenizer, config, path, context(row))
+    if run_config.get("no_vq"):
+        # No Apertus VQ codes: only the prompt ids are needed (the image span is replaced by SigLIP tokens), so a
+        # placeholder image gives the identical text layout and the fp32 VQ encoder never runs.
+        from PIL import Image as PILImage
+
+        dummy = "/tmp/placeholder_image.png"
+        PILImage.new("RGB", (128, 128), "white").save(dummy)
+        for row in rows.to_dict("records"):
+            inputs = processor.apply_chat_template(conversation(dummy, context(row)), add_generation_prompt=True,
+                                                   tokenize=True, return_dict=True, return_tensors="pt")
+            TOKENS[row["image_id"]] = inputs["input_ids"][0].numpy().astype(np.int32)
+        vision_tokenizer = None
+    else:
+        vision_tokenizer, config = load_vision_tokenizer(model_dir, "cuda:0")
+        for row in rows.to_dict("records"):
+            path = "/tmp/predict_img.jpg"
+            open(path, "wb").write(prepared_jpeg(row["image_file"], image_size=image_size))
+            TOKENS[row["image_id"]] = encode_row(processor, vision_tokenizer, config, path, context(row))
     encode_seconds = time.time() - t0
     ocr_seconds = 0.0
     if run_config.get("ocr"):
@@ -1102,7 +1184,7 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     config = json.load(open(run / "postproc.json")) if (run / "postproc.json").exists() else {"constraints": False, "method": "raw"}
     print("post-processing:", {k: config.get(k) for k in ("method", "constraints")}, flush=True)
     np.savez(out / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)
-    answers = finalize(rows["image_id"].tolist(), probs, rows["category"].tolist(), config)
+    answers = finalize(rows["image_id"].tolist(), probs, rows["category"].tolist(), config, rows["product_id"].tolist())
     with open(out / f"{part}.jsonl", "w") as handle:
         for image_id, answer in answers.items():
             handle.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")

@@ -17,9 +17,9 @@ import numpy as np
 import torch
 
 from common import CLASSES, DIMENSIONS, prepared_jpeg, read_part
-from imagetokens import encode_row, load_vision_tokenizer
+from imagetokens import conversation, encode_row, load_vision_tokenizer
 from postprocess import finalize
-from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_text_from_items, predict
+from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_text_from_items, predict, set_image_span
 from ocr import make_readers, ocr_rows
 
 
@@ -37,13 +37,27 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     rows = read_part(csv)
     part = Path(csv).stem
     started = time.time()
-    vision_tokenizer, config = load_vision_tokenizer(model_dir, "cuda:0")
     processor = transformers.AutoProcessor.from_pretrained(model_dir)
+    set_image_span(processor.tokenizer)
     t0 = time.time()
-    for row in rows.to_dict("records"):
-        path = "/tmp/predict_img.jpg"
-        open(path, "wb").write(prepared_jpeg(row["image_file"], image_size=image_size))
-        TOKENS[row["image_id"]] = encode_row(processor, vision_tokenizer, config, path, context(row))
+    if run_config.get("no_vq"):
+        # No Apertus VQ codes: only the prompt ids are needed (the image span is replaced by SigLIP tokens), so a
+        # placeholder image gives the identical text layout and the fp32 VQ encoder never runs.
+        from PIL import Image as PILImage
+
+        dummy = "/tmp/placeholder_image.png"
+        PILImage.new("RGB", (128, 128), "white").save(dummy)
+        for row in rows.to_dict("records"):
+            inputs = processor.apply_chat_template(conversation(dummy, context(row)), add_generation_prompt=True,
+                                                   tokenize=True, return_dict=True, return_tensors="pt")
+            TOKENS[row["image_id"]] = inputs["input_ids"][0].numpy().astype(np.int32)
+        vision_tokenizer = None
+    else:
+        vision_tokenizer, config = load_vision_tokenizer(model_dir, "cuda:0")
+        for row in rows.to_dict("records"):
+            path = "/tmp/predict_img.jpg"
+            open(path, "wb").write(prepared_jpeg(row["image_file"], image_size=image_size))
+            TOKENS[row["image_id"]] = encode_row(processor, vision_tokenizer, config, path, context(row))
     encode_seconds = time.time() - t0
     ocr_seconds = 0.0
     if run_config.get("ocr"):
