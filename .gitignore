@@ -39,3 +39,4 @@ final_images/
 img_*.jpg
 img_*.png
 labeling_guideline.*
+kernels/aperture-ocr-retry/

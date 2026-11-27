@@ -1083,7 +1083,9 @@ def make_readers():
     import easyocr
     import torch
 
-    return [easyocr.Reader(["en", "de", "fr", "it", "nl"], gpu=f"cuda:{i}") for i in range(max(1, torch.cuda.device_count()))]
+    # One reader on cuda:0 only: EasyOCR wraps its models in DataParallel(device_ids=[0]), so a reader on cuda:1 fails
+    # on every image ("module must have its parameters and buffers on device cuda:0"); half the first OCR run was lost.
+    return [easyocr.Reader(["en", "de", "fr", "it", "nl"], gpu="cuda:0")]
 
 
 def ocr_image(reader, path, max_side=1024):
