@@ -47,9 +47,14 @@ def main(model_dir, csv, run, out, image_size=384):
     model.eval()
     classifier = Classifier(model, processor)
     state = torch.load(run / "heads.pt", map_location="cuda:0")
-    for d, head in zip(DIMENSIONS, classifier.heads):
-        head.load_state_dict(state[d])
-    probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
+    for d, head in zip(DIMENSIONS, classifier.query_heads):
+        head.load_state_dict(state["query"][d])
+    for d, head in zip(DIMENSIONS, classifier.pooled_heads):
+        head.load_state_dict(state["pooled"][d])
+    all_probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
+    variant = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
+    probs = all_probs[variant]
+    print("heads used:", variant)
 
     biases = json.load(open(run / "biases.json")) if (run / "biases.json").exists() else {d: [0.0] * len(CLASSES[d]) for d in DIMENSIONS}
     np.savez(out / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)

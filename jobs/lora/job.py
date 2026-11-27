@@ -401,7 +401,7 @@ LIMIT = int(os.environ.get("LIMIT", "0"))
 IMAGE_SIZE = int(os.environ.get("IMAGE_SIZE", "384"))
 BATCH = int(os.environ.get("BATCH", "4"))
 ACCUM = int(os.environ.get("ACCUM", "4"))
-LR_LORA = float(os.environ.get("LR_LORA", "1e-4"))
+LR_LORA = float(os.environ.get("LR_LORA", "2e-4"))
 LR_HEAD = float(os.environ.get("LR_HEAD", "1e-3"))
 LORA_R = int(os.environ.get("LORA_R", "16"))
 RARE_TARGET, MAX_REPEATS = 200, 3
@@ -410,6 +410,18 @@ TOKENS_DIR = os.environ.get("TOKENS_DIR", "")
 GRAD_CKPT = os.environ.get("GRAD_CKPT", "1") == "1"
 FROZEN_FEATS = os.environ.get("FROZEN_FEATS", "0") == "1"
 PRED_BATCH = int(os.environ.get("PRED_BATCH", "16"))
+PERSPECTIVE_SMOOTHING = float(os.environ.get("PERSPECTIVE_SMOOTHING", "0.1"))
+QUERIES = {d: "\n" + d.replace("_", " ") + ":" for d in DIMENSIONS}
+SUFFIX = {"ids": None, "ends": None}
+
+
+def build_suffix(tokenizer):
+    """Token ids of the six dimension queries appended after the prompt, and where each query ends."""
+    ids, ends = [], []
+    for d in DIMENSIONS:
+        ids += tokenizer(QUERIES[d], add_special_tokens=False)["input_ids"]
+        ends.append(len(ids) - 1)
+    SUFFIX["ids"], SUFFIX["ends"] = np.array(ids, dtype=np.int64), ends
 TOKENS = {}
 
 
@@ -473,34 +485,47 @@ class Classifier(nn.Module):
         super().__init__()
         self.model = model
         tokenizer = processor.tokenizer
+        if SUFFIX["ids"] is None:
+            build_suffix(tokenizer)
         lm_head = model.get_output_embeddings().weight.detach().float()
-        self.heads = nn.ModuleList()
+        width = lm_head.shape[1]
+        self.query_heads, self.pooled_heads = nn.ModuleList(), nn.ModuleList()
         for dimension in DIMENSIONS:
             rows = []
             for name in CLASSES[dimension]:
                 ids = tokenizer(" " + name.replace("_", " "), add_special_tokens=False)["input_ids"]
                 rows.append(lm_head[ids].mean(0))
-            head = nn.Linear(2 * lm_head.shape[1], len(CLASSES[dimension]), bias=True)
+            rows = torch.stack(rows)
+            query = nn.Linear(width, len(CLASSES[dimension]), bias=True)
+            pooled = nn.Linear(2 * width, len(CLASSES[dimension]), bias=True)
             with torch.no_grad():
-                head.weight.zero_()
-                head.weight[:, : lm_head.shape[1]].copy_(torch.stack(rows))
-                head.bias.zero_()
-            self.heads.append(head.to(lm_head.device))
+                query.weight.copy_(rows)
+                query.bias.zero_()
+                pooled.weight.zero_()
+                pooled.weight[:, :width].copy_(rows)
+                pooled.bias.zero_()
+            self.query_heads.append(query.to(lm_head.device))
+            self.pooled_heads.append(pooled.to(lm_head.device))
+        self.heads = nn.ModuleList(list(self.query_heads) + list(self.pooled_heads))
 
     def forward(self, inputs):
+        """{'query': 6 logits read at each dimension's query token, 'pooled': 6 logits from [last, mean]}."""
         hidden = backbone(self.model)(**inputs, use_cache=False).last_hidden_state
         mask = inputs["attention_mask"]
-        last = mask.sum(1) - 1
-        last_state = hidden[torch.arange(hidden.shape[0], device=hidden.device), last].float()
+        rows = torch.arange(hidden.shape[0], device=hidden.device)
+        length = mask.sum(1)
+        start = length - len(SUFFIX["ids"])
+        device = self.query_heads[0].weight.device
+        query = [head(hidden[rows, start + end].float().to(device)) for head, end in zip(self.query_heads, SUFFIX["ends"])]
         weights = mask.unsqueeze(-1).to(hidden.dtype)
         mean_state = ((hidden * weights).sum(1) / weights.sum(1)).float()
-        pooled = torch.cat([last_state, mean_state], dim=1)
-        return [head(pooled.to(head.weight.device)) for head in self.heads]
+        pooled_state = torch.cat([hidden[rows, length - 1].float(), mean_state], dim=1).to(device)
+        return {"query": query, "pooled": [head(pooled_state) for head in self.pooled_heads]}
 
 
 def token_batch(device, batch, pad_id):
     """Right-padded batch from cached token ids (image codes already in place): no image work at all."""
-    seqs = [TOKENS[row["image_id"] + ("_m" if mirrored else "")] for row, mirrored in batch]
+    seqs = [np.concatenate([TOKENS[row["image_id"] + ("_m" if mirrored else "")], SUFFIX["ids"]]) for row, mirrored in batch]
     width = max(len(s) for s in seqs)
     ids = torch.full((len(seqs), width), pad_id, dtype=torch.long)
     mask = torch.zeros((len(seqs), width), dtype=torch.long)
@@ -528,6 +553,15 @@ def batch_inputs(processor, device, batch, image_dir="/tmp/train_imgs"):
     inputs = processor.apply_chat_template(
         conversations, add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt", padding=True
     )
+    suffix = torch.from_numpy(SUFFIX["ids"])
+    lengths = inputs["attention_mask"].sum(1).tolist()
+    width = max(lengths) + len(suffix)
+    ids = torch.full((len(lengths), width), processor.tokenizer.pad_token_id or 0, dtype=torch.long)
+    mask = torch.zeros((len(lengths), width), dtype=torch.long)
+    for i, n in enumerate(lengths):
+        ids[i, : n + len(suffix)] = torch.cat([inputs["input_ids"][i, :n], suffix])
+        mask[i, : n + len(suffix)] = 1
+    inputs["input_ids"], inputs["attention_mask"] = ids, mask
     return inputs.to(device)
 
 
@@ -556,18 +590,20 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
     classifier.eval()
     records = rows.to_dict("records")
     order = sorted(range(len(records)), key=lambda i: seq_len(records[i]))
-    probs = {d: np.zeros((len(records), len(CLASSES[d])), np.float32) for d in DIMENSIONS}
+    probs = {v: {d: np.zeros((len(records), len(CLASSES[d])), np.float32) for d in DIMENSIONS} for v in ("query", "pooled")}
     torch.cuda.synchronize()
     started = time.time()
     for start in range(0, len(order), batch_size):
         index = order[start : start + batch_size]
         batch = [(records[i], False) for i in index]
         logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"))
-        for d, l in zip(DIMENSIONS, logits):
-            probs[d][index] = F.softmax(l.float(), -1).cpu().numpy()
+        for variant in ("query", "pooled"):
+            for d, l in zip(DIMENSIONS, logits[variant]):
+                probs[variant][d][index] = F.softmax(l.float(), -1).cpu().numpy()
     torch.cuda.synchronize()
     seconds = time.time() - started
     print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s ({'cached image tokens, language model only' if TOKENS else 'raw images, includes image encoding'})", flush=True)
+    probs["avg"] = {d: (probs["query"][d] + probs["pooled"][d]) / 2 for d in DIMENSIONS}
     classifier.train()
     return probs, len(records) / max(seconds, 1e-9)
 
@@ -625,6 +661,8 @@ def main(model_dir):
         train_rows, holdout_rows = train_rows.iloc[:LIMIT], holdout_rows.iloc[: max(16, LIMIT // 4)]
     model_class = getattr(transformers, "AutoModelForMultimodalLM", None) or transformers.AutoModelForImageTextToText
     processor = transformers.AutoProcessor.from_pretrained(model_dir)
+    build_suffix(processor.tokenizer)
+    print("dimension queries appended after the prompt:", repr(processor.tokenizer.decode(SUFFIX["ids"])), flush=True)
     model = model_class.from_pretrained(model_dir, dtype=torch.bfloat16, device_map={"": 0})
     device = torch.device("cuda:0")
     if FROZEN_FEATS:
@@ -661,7 +699,12 @@ def main(model_dir):
         for batch_index, batch in enumerate(length_batches(examples, BATCH)):
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             logits = classifier(batch_inputs(processor, device, batch))
-            losses = [F.cross_entropy(l.float(), y[:, k], ignore_index=-100) for k, l in enumerate(logits) if (y[:, k] >= 0).any()]
+            losses = []
+            for variant in ("query", "pooled"):
+                for k, l in enumerate(logits[variant]):
+                    if (y[:, k] >= 0).any():
+                        smoothing = PERSPECTIVE_SMOOTHING if DIMENSIONS[k] == "perspective" else 0.0
+                        losses.append(F.cross_entropy(l.float(), y[:, k], ignore_index=-100, label_smoothing=smoothing))
             loss = torch.stack(losses).mean() / ACCUM
             loss.backward()
             running.append(loss.item() * ACCUM)
@@ -678,11 +721,20 @@ def main(model_dir):
                     break
 
     model.save_pretrained(OUT_DIR / "adapter")
-    torch.save({d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.heads)}, OUT_DIR / "heads.pt")
+    torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
+                "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, OUT_DIR / "heads.pt")
     probs, speed = predict(classifier, processor, device, holdout_rows)
-    np.savez(OUT_DIR / "holdout_probs.npz", ids=np.array(holdout_rows["image_id"].tolist()), **probs)
-    metrics = score_predictions(holdout_rows, answers_from(holdout_rows, probs), f"lora r{LORA_R} ep{EPOCHS} img{IMAGE_SIZE} | {speed:.2f} img/s")
-    json.dump({"overall": metrics["overall"]["f1_macro"], "img_per_s": speed}, open(OUT_DIR / "holdout_score.json", "w"))
+    ids = np.array(holdout_rows["image_id"].tolist())
+    scores = {}
+    for variant, p in probs.items():
+        np.savez(OUT_DIR / f"holdout_probs_{variant}.npz", ids=ids, **p)
+        metrics = score_predictions(holdout_rows, answers_from(holdout_rows, p),
+                                    f"lora r{LORA_R} ep{EPOCHS} img{IMAGE_SIZE} lr{LR_LORA} heads={variant} | {speed:.2f} img/s")
+        scores[variant] = {d: metrics[d]["f1_macro"] for d in list(DIMENSIONS) + ["overall"] if d in metrics}
+    best = max(scores, key=lambda v: scores[v]["overall"])
+    np.savez(OUT_DIR / "holdout_probs.npz", ids=ids, **probs[best])
+    json.dump({"scores": scores, "best_heads": best, "img_per_s": speed}, open(OUT_DIR / "holdout_score.json", "w"), indent=1)
+    print("holdout macro-F1 by head type:", {v: round(s["overall"], 4) for v, s in scores.items()}, "-> using", best, flush=True)
     for part in [p for p in os.environ.get("PREDICT", "dev").split(",") if p]:
         csv = DATA_DIR / "dev.csv" if part == "dev" else DATA_DIR / "final" / "final.csv"
         if not csv.exists():
@@ -693,9 +745,11 @@ def main(model_dir):
         if LIMIT:
             rows = rows.iloc[:LIMIT]
         probs, speed = predict(classifier, processor, device, rows)
-        np.savez(OUT_DIR / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)
+        for variant, p in probs.items():
+            np.savez(OUT_DIR / f"{part}_probs_{variant}.npz", ids=np.array(rows["image_id"].tolist()), **p)
+        np.savez(OUT_DIR / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs[best])
         with open(OUT_DIR / f"{part}.jsonl", "w") as out:
-            for image_id, answer in answers_from(rows, probs).items():
+            for image_id, answer in answers_from(rows, probs[best]).items():
                 out.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")
 
 
