@@ -489,6 +489,7 @@ EPOCH_EVAL = os.environ.get("EPOCH_EVAL", "1") == "1"  # score the holdout after
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
+OCR_LIVE = {"on": False}  # inference: OCR runs in a background thread; extra_ids waits for an image's text
 ON_CHECKPOINT = []  # callbacks(path) run after each saved checkpoint, e.g. an upload, so a cancelled job keeps its epochs
 OCR_TEXT = {}
 EXTRA_IDS = {}
@@ -531,10 +532,19 @@ def load_ocr(ocr_dir, min_conf=0.3, max_chars=200):
     print(f"OCR text for {len(OCR_TEXT)} images ({sum(bool(t) for t in OCR_TEXT.values())} with text, {failed} OCR failures)", flush=True)
 
 
+def set_flip_tta(enabled):
+    global FLIP_TTA
+    FLIP_TTA = bool(enabled)
+
+
 def extra_ids(tokenizer, image_id, mirrored):
     """Tokens of the OCR line for an image. Mirrored copies get their original's line, so the layout is identical."""
-    if not OCR_TEXT:
+    if not OCR_TEXT and not OCR_LIVE["on"]:
         return np.zeros(0, dtype=np.int64)
+    if image_id not in OCR_TEXT and OCR_LIVE["on"]:
+        deadline = time.time() + 900
+        while image_id not in OCR_TEXT and time.time() < deadline:
+            time.sleep(0.005)
     if image_id not in OCR_TEXT:
         raise KeyError(f"no OCR result for {image_id}")
     if image_id not in EXTRA_IDS:
@@ -1447,6 +1457,7 @@ LoRA-adapted Apertus reads the prompt once and the heads score all 41 classes. W
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -1513,12 +1524,32 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
                 TOKENS[row["image_id"] + ("_m" if mirrored else "")] = encode_row(processor, vision_tokenizer, config, path, context(row))
     encode_seconds = time.time() - t0
     ocr_seconds = 0.0
+    ocr_thread = None
     if run_config.get("ocr"):
-        t1 = time.time()
-        found = ocr_rows(list(zip(rows["image_id"], rows["image_file"])), make_readers())
-        OCR_TEXT.update({image_id: ocr_text_from_items(items) for image_id, items in found.items()})
-        ocr_seconds = time.time() - t1
-        print(f"OCR on {len(found)} images in {ocr_seconds:.0f}s", flush=True)
+        # OCR runs in the background, in the order predict() consumes images (by sequence length), so it overlaps
+        # model loading, image encoding and the Apertus pass; each batch waits only for its own images' text.
+        import threading
+
+        order = sorted(rows.to_dict("records"), key=seq_len)
+        reader = make_readers()[0]
+        ocr_timing = {}
+
+        def run_ocr():
+            t1 = time.time()
+            for row in order:
+                try:
+                    OCR_TEXT[row["image_id"]] = ocr_text_from_items(ocr_image(reader, row["image_file"]))
+                except Exception as error:
+                    OCR_TEXT[row["image_id"]] = ""
+                    print(row["image_id"], "OCR failed:", type(error).__name__, str(error)[:100], flush=True)
+            ocr_timing["seconds"] = time.time() - t1
+            print(f"OCR on {len(order)} images in {ocr_timing['seconds']:.0f}s (background)", flush=True)
+
+        OCR_LIVE["on"] = True
+        ocr_thread = threading.Thread(target=run_ocr, daemon=True)
+        ocr_thread.start()
+    infer_tta = os.environ.get("INFER_TTA", "1") != "0"
+    set_flip_tta(infer_tta)
     del vision_tokenizer
     torch.cuda.empty_cache()
 
@@ -1549,6 +1580,8 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         model.unmerge_adapter()  # restore the base weights before the next ensemble member's adapter
         rates.append(rate)
         variant = json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query"
+        if not infer_tta and variant not in all_probs:
+            variant = variant.split("_")[0]  # same heads, single view (INFER_TTA=0)
         if variant not in all_probs:
             raise KeyError(f"best heads {variant} not produced at inference (variants: {sorted(all_probs)})")
         print(f"{r.name}: heads {variant}, {rate:.2f} img/s", flush=True)
@@ -1560,6 +1593,10 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         del classifier
         torch.cuda.empty_cache()
     forward_rate = 1.0 / sum(1.0 / r for r in rates)
+    if ocr_thread is not None:
+        ocr_thread.join()
+        OCR_LIVE["on"] = False
+        ocr_seconds = ocr_timing.get("seconds", 0.0)
 
     # Post-processing: an explicit file, else the run's own (single run), else raw argmax for an ensemble.
     if postproc:
@@ -1628,5 +1665,6 @@ for part in PARTS:
 print("seconds per part (end to end incl. model load):", timings, flush=True)
 
 api = HfApi()
+api.create_repo(RUN_REPO, private=True, exist_ok=True)
 api.upload_folder(folder_path=str(OUT), repo_id=RUN_REPO, path_in_repo=f"{RUN_NAME}/predictions_{time.strftime('%d%H%M')}")
 print("uploaded predictions; total", round(time.time() - started_all), "s")

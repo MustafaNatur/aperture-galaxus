@@ -73,6 +73,7 @@ EPOCH_EVAL = os.environ.get("EPOCH_EVAL", "1") == "1"  # score the holdout after
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
+OCR_LIVE = {"on": False}  # inference: OCR runs in a background thread; extra_ids waits for an image's text
 ON_CHECKPOINT = []  # callbacks(path) run after each saved checkpoint, e.g. an upload, so a cancelled job keeps its epochs
 OCR_TEXT = {}
 EXTRA_IDS = {}
@@ -115,10 +116,19 @@ def load_ocr(ocr_dir, min_conf=0.3, max_chars=200):
     print(f"OCR text for {len(OCR_TEXT)} images ({sum(bool(t) for t in OCR_TEXT.values())} with text, {failed} OCR failures)", flush=True)
 
 
+def set_flip_tta(enabled):
+    global FLIP_TTA
+    FLIP_TTA = bool(enabled)
+
+
 def extra_ids(tokenizer, image_id, mirrored):
     """Tokens of the OCR line for an image. Mirrored copies get their original's line, so the layout is identical."""
-    if not OCR_TEXT:
+    if not OCR_TEXT and not OCR_LIVE["on"]:
         return np.zeros(0, dtype=np.int64)
+    if image_id not in OCR_TEXT and OCR_LIVE["on"]:
+        deadline = time.time() + 900
+        while image_id not in OCR_TEXT and time.time() < deadline:
+            time.sleep(0.005)
     if image_id not in OCR_TEXT:
         raise KeyError(f"no OCR result for {image_id}")
     if image_id not in EXTRA_IDS:

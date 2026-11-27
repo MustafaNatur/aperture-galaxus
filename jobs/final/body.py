@@ -39,5 +39,6 @@ for part in PARTS:
 print("seconds per part (end to end incl. model load):", timings, flush=True)
 
 api = HfApi()
+api.create_repo(RUN_REPO, private=True, exist_ok=True)
 api.upload_folder(folder_path=str(OUT), repo_id=RUN_REPO, path_in_repo=f"{RUN_NAME}/predictions_{time.strftime('%d%H%M')}")
 print("uploaded predictions; total", round(time.time() - started_all), "s")
