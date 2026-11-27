@@ -12,6 +12,10 @@ started_all = time.time()
 
 FINAL_SHA256 = "4b37a260c9fcc0325e8ee43ec5db1519dea7ff6ced0d918fb691c1c563506465"  # from the competition README
 archive_path = DATA_DIR / "final_encrypted.bin"
+if ("final" in PARTS or os.environ.get("CHECK_FINAL") == "1") and not archive_path.exists():
+    raise SystemExit(f"{archive_path} is missing")
+if "final" in PARTS and os.environ.get("PREDICT_LIMIT"):
+    raise SystemExit("PREDICT_LIMIT is set: it would truncate the final predictions")
 if archive_path.exists():
     import hashlib
 
@@ -27,8 +31,8 @@ if os.environ.get("CHECK_FINAL") == "1":
     try:
         with py7zr.SevenZipFile(archive_path) as archive:
             print("archive opened without a password, entries:", archive.getnames()[:5], flush=True)
-    except Exception as error:
-        print("archive needs the passphrase as expected:", type(error).__name__, str(error)[:120], flush=True)
+    except py7zr.exceptions.PasswordRequired as error:
+        print("archive needs the passphrase as expected:", type(error).__name__, flush=True)
     raise SystemExit(0)
 model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/root/apertus8b")
 run_dirs = []

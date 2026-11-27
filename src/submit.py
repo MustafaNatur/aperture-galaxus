@@ -33,6 +33,11 @@ def main():
     for dimension in DIMENSIONS:
         assert submission[dimension].isin(CLASSES[dimension]).all(), f"{dimension}: empty cell or unknown class"
     dev_ids = set(pd.read_csv(DATA_DIR / "dev.csv", dtype=str)["image_id"])
+    if args.final:
+        # The final file must cover every final image: a truncated run (e.g. a leftover PREDICT_LIMIT) would otherwise
+        # silently fall back to the constant answers of the sample submission.
+        missing = [i for i in sample["image_id"] if i not in dev_ids and i not in answers]
+        assert not missing, f"{len(missing)} final images have no prediction"
     n_dev = sum(i in dev_ids for i in ids)
     submission.to_csv(args.out, index=False)
     print(f"{args.out}: {n_dev}/{len(dev_ids)} dev rows predicted, {len(ids) - n_dev} final rows predicted, "

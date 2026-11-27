@@ -42,6 +42,14 @@ def to_fp8(model):
     print("Apertus linear layers quantised to FP8", flush=True)
 
 
+def chosen_heads(run):
+    """The run's selected head variant; an epoch checkpoint (run/epochN) uses its parent run's choice."""
+    for folder in (run, run.parent):
+        if (folder / "holdout_score.json").exists():
+            return json.load(open(folder / "holdout_score.json"))["best_heads"]
+    raise FileNotFoundError(f"no holdout_score.json for {run}; set BEST_HEADS")
+
+
 LAYOUT_KEYS = ("image_size", "ocr", "siglip", "siglip_dense", "no_vq", "dino", "dino_size", "dino_init", "soft_grid", "siglip_pad", "siglip_tiles", "prompt", "queries")
 
 
@@ -55,8 +63,17 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
     runs = [Path(r) for r in (run if isinstance(run, (list, tuple)) else [run])]
     out = Path(out)
     configs = [json.load(open(r / "run_config.json")) if (r / "run_config.json").exists() else {} for r in runs]
+    def layout(c):
+        """Input-layout keys with the same defaults configure() applies (older runs lack the newer keys)."""
+        return {"image_size": c.get("image_size", 384), "ocr": bool(c.get("ocr")), "siglip": bool(c.get("siglip")),
+                "siglip_dense": bool(c.get("siglip_dense")), "no_vq": bool(c.get("no_vq")), "dino": c.get("dino") or "",
+                "dino_size": int(c.get("dino_size") or 448) if c.get("dino") else 0, "dino_init": c.get("dino_init") or "",
+                "soft_grid": int(c.get("soft_grid") or 16), "siglip_pad": bool(c.get("siglip_pad")),
+                "siglip_tiles": bool(c.get("siglip_tiles")), "prompt": c.get("prompt"), "queries": c.get("queries")}
+
     for r, c in zip(runs[1:], configs[1:]):
-        differs = {k: (configs[0].get(k), c.get(k)) for k in LAYOUT_KEYS if configs[0].get(k) != c.get(k)}
+        a, b = layout(configs[0]), layout(c)
+        differs = {k: (a[k], b[k]) for k in a if a[k] != b[k]}
         if differs:
             raise ValueError(f"{r} has a different input layout from {runs[0]}: {differs}")
     run, run_config = runs[0], configs[0]
@@ -87,8 +104,8 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         vision_tokenizer = None
     else:
         # With VQ tokens, flip TTA needs each image's mirror encoded too (NO_VQ mirrors on the fly).
-        best = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
-        views = (False, True) if best.endswith("_tta") else (False,)
+        best = os.environ.get("BEST_HEADS") or chosen_heads(run)
+        views = (False, True) if best.endswith(("_tta", "_eq")) else (False,)
         vision_tokenizer, config = load_vision_tokenizer(model_dir, "cuda:0")
         for row in rows.to_dict("records"):
             for mirrored in views:
@@ -110,7 +127,7 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         # Separate processes (EasyOCR's per-box decoding holds the GIL, so threads barely helped: 4.2 -> 4.8 img/s).
         processes, files = start_ocr_processes([(r["image_id"], r["image_file"]) for r in order], workers)
         def collect():
-            collect_ocr(processes, files, OCR_TEXT, ocr_text_from_items)
+            collect_ocr(processes, files, OCR_TEXT, ocr_text_from_items, on_dead=lambda: OCR_LIVE.__setitem__("dead", True))
             missing = [r["image_id"] for r in order if r["image_id"] not in OCR_TEXT]
             if missing:  # a crashed worker must fail the run loudly, not leave the model waiting 15 minutes per image
                 print(f"OCR missing for {len(missing)} images", flush=True)
@@ -119,7 +136,9 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         collector = threading.Thread(target=collect, daemon=True)
         collector.start()
         ocr_thread = [collector]
-    infer_tta = os.environ.get("INFER_TTA", "1") != "0"
+    # Mirrored second view only if some run's chosen heads need it (or INFER_TTA forces it on/off).
+    wanted = [os.environ.get("BEST_HEADS") or chosen_heads(r) for r in runs]
+    infer_tta = {"0": False, "1": True}.get(os.environ.get("INFER_TTA", ""), any(v.endswith(("_tta", "_eq")) for v in wanted))
     set_flip_tta(infer_tta)
     del vision_tokenizer
     torch.cuda.empty_cache()
@@ -146,19 +165,20 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
             classifier.direction.load_state_dict(state["direction"])
         if classifier.adapter is not None:
             load_adapter_state(classifier.adapter, torch.load(r / "visual_projector.pt", map_location="cuda:0"))
-        model.merge_adapter()  # LoRA folded into the base weights for inference (no per-layer adapter overhead)
-        use_fp8 = os.environ.get("FP8") == "1" and len(runs) == 1  # FP8 weights cannot be unmerged: single model only
+        single = len(runs) == 1
+        if single:
+            model.merge_adapter()  # one model: LoRA folded into the weights (measured: 99.72% identical to unmerged)
+        use_fp8 = os.environ.get("FP8") == "1" and single  # FP8 weights cannot be unmerged: single model only
         if os.environ.get("FP8") == "1" and not use_fp8:
             print("FP8 ignored for an ensemble (adapters must be unmerged between members)", flush=True)
         if use_fp8:
             to_fp8(model)
         all_probs, rate = predict(classifier, processor, torch.device("cuda:0"), rows)
-        if not use_fp8:
-            model.unmerge_adapter()  # restore the base weights before the next ensemble member's adapter
+        # Ensembles never merge (bf16 merge/unmerge would drift the shared base weights across members).
         rates.append(rate)
         # BEST_HEADS overrides the run's own choice: ALL_DATA runs train on their holdout, so their best_heads is picked
         # on training data; use the honest out-of-fold winner instead (e.g. avg_tta for the 4B setup).
-        variant = os.environ.get("BEST_HEADS") or (json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query")
+        variant = os.environ.get("BEST_HEADS") or chosen_heads(r)
         if not infer_tta and variant not in all_probs:
             variant = variant.split("_")[0]  # same heads, single view (INFER_TTA=0)
         if variant not in all_probs:

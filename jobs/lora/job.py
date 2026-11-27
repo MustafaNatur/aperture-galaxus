@@ -156,6 +156,7 @@ def frozen_split():
         return labeled[~in_fold].reset_index(drop=True), labeled[in_fold].reset_index(drop=True)
     is_holdout = labeled["product_id"].isin(holdout_products)
     if os.environ.get("ALL_DATA") == "1":
+        assert FOLD < 0, "ALL_DATA=1 and FOLD are mutually exclusive"
         # Final models: train on every labelled image. The "holdout" returned is then seen in training, so its scores
         # only check that the pipeline runs; real estimates come from the frozen-holdout runs and the 3-fold OOF.
         return labeled.reset_index(drop=True), labeled[is_holdout].reset_index(drop=True)
@@ -1234,7 +1235,7 @@ def main(model_dir):
             examples += [(r, True) for r in dev_records if NO_VQ or r["image_id"] + "_m" in TOKENS]
         print(f"self-training: {len(dev_records)} dev images with teacher soft targets (weight {PSEUDO_WEIGHT}, "
               f"min confidence {PSEUDO_MIN_CONF})", flush=True)
-    steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
+    steps_per_epoch = max(1, len(length_batches(list(examples), BATCH, shuffle=False)) // ACCUM)  # what the loop makes
     total_steps = max(1, int(steps_per_epoch * EPOCHS))
     print(f"{len(train_rows)} train images -> {len(examples)} examples/epoch, {total_steps} optimizer steps", flush=True)
     lora_params = [p for p in model.parameters() if p.requires_grad]

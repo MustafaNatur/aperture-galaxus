@@ -817,7 +817,7 @@ def main(model_dir):
             examples += [(r, True) for r in dev_records if NO_VQ or r["image_id"] + "_m" in TOKENS]
         print(f"self-training: {len(dev_records)} dev images with teacher soft targets (weight {PSEUDO_WEIGHT}, "
               f"min confidence {PSEUDO_MIN_CONF})", flush=True)
-    steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
+    steps_per_epoch = max(1, len(length_batches(list(examples), BATCH, shuffle=False)) // ACCUM)  # what the loop makes
     total_steps = max(1, int(steps_per_epoch * EPOCHS))
     print(f"{len(train_rows)} train images -> {len(examples)} examples/epoch, {total_steps} optimizer steps", flush=True)
     lora_params = [p for p in model.parameters() if p.requires_grad]

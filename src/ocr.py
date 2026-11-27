@@ -110,7 +110,7 @@ def start_ocr_processes(items, workers, work_dir="/tmp/ocr_workers"):
     return processes, files
 
 
-def collect_ocr(processes, files, sink, to_text):
+def collect_ocr(processes, files, sink, to_text, on_dead=None):
     """Tail the workers' result files into sink[image_id] = to_text(items) until every worker has exited."""
     import json
     import time
@@ -118,6 +118,8 @@ def collect_ocr(processes, files, sink, to_text):
     handles = [open(f, "rb") for f in files]  # binary: byte offsets are exact, so a half-written line is re-read whole
     while True:
         alive = any(p.poll() is None for p in processes)
+        if on_dead is not None and any(p.returncode not in (None, 0) for p in processes):
+            on_dead()  # a worker crashed: its images will never get text, so fail now rather than time out
         got = False
         for handle in handles:
             while True:
