@@ -566,7 +566,9 @@ class VisualAdapter(nn.Module):
 
     def forward(self, batch):
         device = self.project[0].weight.device
-        pixels = self.processor.image_processor(images=self.images(batch), return_tensors="pt")["pixel_values"]
+        # channels_last stated explicitly: a tiny image (dev has a 3x3 one) is otherwise read as channels-first.
+        pixels = self.processor.image_processor(images=self.images(batch), return_tensors="pt",
+                                                input_data_format="channels_last")["pixel_values"]
         grad = bool(self.trainable) and torch.is_grad_enabled() and self.project.training
         with torch.set_grad_enabled(grad), torch.autocast("cuda", dtype=torch.bfloat16):
             out = self.encoder(pixel_values=pixels.to(device, next(self.encoder.parameters()).dtype))
