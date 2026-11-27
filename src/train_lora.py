@@ -65,8 +65,7 @@ def load_ocr(ocr_dir, min_conf=0.3, max_chars=200):
     """OCR text per image (an open-weights helper reads the visible text; Apertus decides)."""
     for path in Path(ocr_dir).rglob("*.json"):
         for image_id, items in json.load(open(path)).items():
-            if isinstance(items, list):
-                OCR_TEXT[image_id] = ocr_text_from_items(items, min_conf, max_chars)
+            OCR_TEXT[image_id] = ocr_text_from_items(items, min_conf, max_chars) if isinstance(items, list) else ""
     print(f"OCR text for {len(OCR_TEXT)} images ({sum(bool(t) for t in OCR_TEXT.values())} with text)", flush=True)
 
 

@@ -24,6 +24,8 @@ for part in PARTS:
     predict_main(model_dir, csv, run_dir, OUT)
     timings[part] = round(time.time() - t0)
     TOKENS.clear()
+    OCR_TEXT.clear()
+    EXTRA_IDS.clear()
 print("seconds per part (end to end incl. model load):", timings, flush=True)
 
 api = HfApi()

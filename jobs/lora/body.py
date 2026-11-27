@@ -26,6 +26,20 @@ if os.environ.get("TOKENS_KERNEL"):
         print(f"{len(list(target.rglob('*.npz')))} token shards from {kernel}", flush=True)
     os.environ["KAGGLE_API_TOKEN"] = default_token
     TOKENS_DIR = str(tokens_dir)
+if os.environ.get("OCR_KERNEL"):
+    from kaggle.api.kaggle_api_extended import KaggleApi
+
+    default_token = os.environ.get("KAGGLE_API_TOKEN", "")
+    ocr_dir = Path("/root/ocr_out")
+    for kernel in os.environ["OCR_KERNEL"].split(","):
+        owner = kernel.split("/")[0]
+        os.environ["KAGGLE_API_TOKEN"] = os.environ.get(f"KAGGLE_TOKEN_{owner.upper()}", default_token)
+        kaggle_api = KaggleApi()
+        kaggle_api.authenticate()
+        kaggle_api.kernels_output(kernel, path=str(ocr_dir / kernel.split("/")[-1]))
+    os.environ["KAGGLE_API_TOKEN"] = default_token
+    OCR_DIR = str(ocr_dir)
+    print("OCR files:", [p.name for p in ocr_dir.rglob("*.json")], flush=True)
 if os.environ.get("TOKENS_HF"):
     tokens_dir = Path(TOKENS_DIR) if TOKENS_DIR else Path("/root/tokens_out")
     for item in os.environ["TOKENS_HF"].split(","):
