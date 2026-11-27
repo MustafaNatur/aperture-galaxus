@@ -1714,7 +1714,8 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
             t.join()
         OCR_LIVE["on"] = False
         ocr_seconds = time.time() - ocr_timing["start"]
-        print(f"OCR on {len(rows)} images finished {ocr_seconds:.0f}s after start ({len(ocr_thread)} workers, background)", flush=True)
+        print(f"OCR on {len(rows)} images finished {ocr_seconds:.0f}s after start "
+              f"({os.environ.get('OCR_WORKERS', '3')} worker processes, background)", flush=True)
 
     # Post-processing: an explicit file, else the run's own (single run), else raw argmax for an ensemble.
     if postproc:
