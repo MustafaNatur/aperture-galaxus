@@ -26,6 +26,14 @@ if os.environ.get("TOKENS_KERNEL"):
         print(f"{len(list(target.rglob('*.npz')))} token shards from {kernel}", flush=True)
     os.environ["KAGGLE_API_TOKEN"] = default_token
     TOKENS_DIR = str(tokens_dir)
+if os.environ.get("TOKENS_HF"):
+    tokens_dir = Path(TOKENS_DIR) if TOKENS_DIR else Path("/data/tokens_out")
+    for item in os.environ["TOKENS_HF"].split(","):
+        repo, token_env = item.split("@")
+        snapshot_download(repo, repo_type="dataset", local_dir=str(tokens_dir / repo.replace("/", "_")),
+                          token=os.environ.get(token_env))
+        print(f"token shards from HF {repo}: {len(list((tokens_dir / repo.replace('/', '_')).rglob('*.npz')))}", flush=True)
+    TOKENS_DIR = str(tokens_dir)
 main(model_dir)
 api = HfApi()
 api.create_repo(RUN_REPO, private=True, exist_ok=True)
