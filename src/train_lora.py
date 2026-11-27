@@ -40,6 +40,7 @@ GRAD_CKPT = os.environ.get("GRAD_CKPT", "1") == "1"
 FROZEN_FEATS = os.environ.get("FROZEN_FEATS", "0") == "1"
 PRED_BATCH = int(os.environ.get("PRED_BATCH", "16"))
 PERSPECTIVE_SMOOTHING = float(os.environ.get("PERSPECTIVE_SMOOTHING", "0.1"))
+PERSPECTIVE_WEIGHT = float(os.environ.get("PERSPECTIVE_WEIGHT", "1.0"))  # loss weight of the perspective terms
 QUERIES = {d: "\n" + d.replace("_", " ") + ":" for d in DIMENSIONS}
 OCR_DIR = os.environ.get("OCR_DIR", "")
 SIGLIP = os.environ.get("SIGLIP", "0") == "1"
@@ -799,7 +800,7 @@ def main(model_dir):
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
                "siglip_dense": SIGLIP_DENSE, "soft_grid": SOFT_GRID, "siglip_pad": SIGLIP_PAD, "siglip_tiles": SIGLIP_TILES,
-               "rare_target": RARE_TARGET, "max_repeats": MAX_REPEATS, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
+               "rare_target": RARE_TARGET, "max_repeats": MAX_REPEATS, "perspective_weight": PERSPECTIVE_WEIGHT, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
                "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS,
                "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT,
@@ -879,7 +880,7 @@ def main(model_dir):
                 for k, l in enumerate(logits[variant]):
                     if (y[:, k] >= 0).any():
                         smoothing = PERSPECTIVE_SMOOTHING if DIMENSIONS[k] == "perspective" else 0.0
-                        weight = single_weight if DIMENSIONS[k] == "perspective" else 1.0
+                        weight = single_weight * PERSPECTIVE_WEIGHT if DIMENSIONS[k] == "perspective" else 1.0
                         losses.append(weight * F.cross_entropy(l.float(), y[:, k], ignore_index=-100, label_smoothing=smoothing))
             if PSEUDO:
                 for k, dimension in enumerate(DIMENSIONS):
@@ -899,7 +900,7 @@ def main(model_dir):
                 for variant in ("query", "pooled"):
                     l = logits[variant][k].float()
                     z = equivariant_logits(l[index], l[base:], d[index], d[base:])
-                    losses.append(F.cross_entropy(z, yp, ignore_index=-100, label_smoothing=PERSPECTIVE_SMOOTHING))
+                    losses.append(PERSPECTIVE_WEIGHT * F.cross_entropy(z, yp, ignore_index=-100, label_smoothing=PERSPECTIVE_SMOOTHING))
             loss = torch.stack(losses).mean() / ACCUM
             loss.backward()
             running.append(loss.item() * ACCUM)
