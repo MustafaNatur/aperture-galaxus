@@ -1980,6 +1980,7 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
 
 
 
+import json
 import py7zr
 from huggingface_hub import HfApi, snapshot_download
 
@@ -2026,6 +2027,14 @@ for k, item in enumerate(RUNS):
                                    token=os.environ.get(token_env) if token_env else None)) / name
     run_dirs.append(local)
 print("models:", [str(d) for d in run_dirs], flush=True)
+if os.environ.get("ENSEMBLE_WEIGHTS_HF"):
+    # ENSEMBLE_WEIGHTS_HF=repo:path.json[@TOKEN_ENV] -> per-dimension member weights fitted on out-of-fold predictions
+    spec, _, token_env = os.environ["ENSEMBLE_WEIGHTS_HF"].partition("@")
+    repo, path_in_repo = spec.split(":", 1)
+    from huggingface_hub import hf_hub_download
+
+    os.environ["ENSEMBLE_WEIGHTS"] = hf_hub_download(repo, path_in_repo, token=os.environ.get(token_env) if token_env else None)
+    print("ensemble weights:", json.load(open(os.environ["ENSEMBLE_WEIGHTS"]))["weights"], flush=True)
 if "final" in PARTS:
     final_dir = DATA_DIR / "final"
     if not (final_dir / "final.csv").exists():
