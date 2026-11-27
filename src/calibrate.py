@@ -110,14 +110,16 @@ def main():
     run = Path(args.run)
     tag = args.tag or run.name
 
-    _, holdout_rows = frozen_split()
+    # Rows are looked up by id in train.csv, so a fold run (validation = one of K folds) and a frozen-holdout run
+    # are handled the same way; class priors come from the rows the model was trained on (the complement).
     ids, probs = load_probs(run / "holdout_probs.npz")
-    rows = holdout_rows.set_index("image_id").loc[ids].reset_index()
+    labeled = read_part(DATA_DIR / "train.csv")
+    rows = labeled.set_index("image_id").loc[ids].reset_index()
+    train_complement = labeled[~labeled["image_id"].isin(set(ids))].reset_index(drop=True)
     zero = {d: np.zeros(len(CLASSES[d])) for d in DIMENSIONS}
     score_predictions(rows, biased_answers(ids, probs, zero), f"{tag} raw argmax")
 
-    train_rows, _ = frozen_split()
-    priors = class_priors(train_rows)
+    priors = class_priors(train_complement)
     categories = rows["category"].tolist()
     folds = list(GroupKFold(2).split(rows, groups=rows["product_id"]))
     results = {}

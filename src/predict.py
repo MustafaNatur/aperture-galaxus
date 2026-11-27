@@ -53,11 +53,15 @@ def predict_main(model_dir, csv, run, out, image_size=None):
             TOKENS[row["image_id"]] = inputs["input_ids"][0].numpy().astype(np.int32)
         vision_tokenizer = None
     else:
+        # With VQ tokens, flip TTA needs each image's mirror encoded too (NO_VQ mirrors on the fly).
+        best = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
+        views = (False, True) if best.endswith("_tta") else (False,)
         vision_tokenizer, config = load_vision_tokenizer(model_dir, "cuda:0")
         for row in rows.to_dict("records"):
-            path = "/tmp/predict_img.jpg"
-            open(path, "wb").write(prepared_jpeg(row["image_file"], image_size=image_size))
-            TOKENS[row["image_id"]] = encode_row(processor, vision_tokenizer, config, path, context(row))
+            for mirrored in views:
+                path = "/tmp/predict_img.jpg"
+                open(path, "wb").write(prepared_jpeg(row["image_file"], mirrored=mirrored, image_size=image_size))
+                TOKENS[row["image_id"] + ("_m" if mirrored else "")] = encode_row(processor, vision_tokenizer, config, path, context(row))
     encode_seconds = time.time() - t0
     ocr_seconds = 0.0
     if run_config.get("ocr"):
@@ -83,6 +87,8 @@ def predict_main(model_dir, csv, run, out, image_size=None):
         load_adapter_state(classifier.adapter, torch.load(run / "visual_projector.pt", map_location="cuda:0"))
     all_probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
     variant = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
+    if variant not in all_probs:
+        raise KeyError(f"best heads {variant} not produced at inference (variants: {sorted(all_probs)})")
     probs = all_probs[variant]
     print("heads used:", variant)
 

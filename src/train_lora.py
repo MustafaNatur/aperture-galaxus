@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from common import CLASSES, DATA_DIR, DIMENSIONS, MIRRORED_PERSPECTIVES, PROMPT, frozen_split, opaque_rgb_on_white, prepared_jpeg, read_part, score_predictions
+from common import CLASSES, DATA_DIR, DIMENSIONS, FOLD, NFOLDS, MIRRORED_PERSPECTIVES, PROMPT, frozen_split, opaque_rgb_on_white, prepared_jpeg, read_part, score_predictions
 from imagetokens import load_shards
 
 SEED = 3407
@@ -559,7 +559,8 @@ def main(model_dir):
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
                "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
-               "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL},
+               "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
+               "fold": FOLD, "nfolds": NFOLDS},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
