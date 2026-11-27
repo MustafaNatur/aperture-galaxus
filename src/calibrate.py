@@ -17,10 +17,7 @@ from sklearn.model_selection import GroupKFold
 
 from common import CLASSES, DATA_DIR, DIMENSIONS, frozen_split, read_part, score_predictions
 from heads import human_targets, tune_bias
-
-
-NO_PERSON_SUBJECTS = {"accessories", "logo", "placeholder", "energy_label"}
-FOOD_CATEGORY = "Beauty & Supermarket"
+from postprocess import constrain, finalize
 
 
 def class_priors(train_rows):
@@ -31,19 +28,6 @@ def class_priors(train_rows):
         counts = np.bincount(y[mask], minlength=len(CLASSES[d])).astype(float) + 1.0
         priors[d] = counts / counts.sum()
     return priors
-
-
-def apply_constraints(probs, categories):
-    """Guideline/data hard constraints, applied to probabilities before argmax (copies, rows aligned with categories)."""
-    out = {d: probs[d].copy() for d in DIMENSIONS}
-    tc, tl, subj, ind = (CLASSES[d] for d in ("text_classification", "text_language", "subject", "individuals"))
-    not_food = np.array([c != FOOD_CATEGORY for c in categories])
-    out["text_classification"][not_food, tc.index("nutritional_info")] = 0.0
-    nutrition = out["text_classification"].argmax(1) == tc.index("nutritional_info")
-    out["text_language"][nutrition, tl.index("none")] = 0.0
-    no_person = np.isin(np.array(subj)[out["subject"].argmax(1)], list(NO_PERSON_SUBJECTS))
-    out["individuals"][no_person, ind.index("individual_present")] = 0.0
-    return out
 
 
 def tau_answers(ids, probs, priors, taus):
@@ -110,30 +94,44 @@ def main():
 
     train_rows, _ = frozen_split()
     priors = class_priors(train_rows)
-    constrained = apply_constraints(probs, rows["category"].tolist())
-    score_predictions(rows, biased_answers(ids, constrained, zero), f"{tag} raw + hard constraints")
+    categories = rows["category"].tolist()
     folds = list(GroupKFold(2).split(rows, groups=rows["product_id"]))
-    for label, source in (("", probs), (" + constraints", constrained)):
-        crossfit_bias, crossfit_tau = {}, {}
-        for fit_index, eval_index in folds:
-            sub = {d: source[d][eval_index] for d in DIMENSIONS}
-            eval_ids = [ids[i] for i in eval_index]
-            crossfit_bias.update(biased_answers(eval_ids, sub, fit_biases(rows, source, fit_index)))
-            crossfit_tau.update(tau_answers(eval_ids, sub, priors, fit_taus(rows, source, priors, fit_index)))
-        score_predictions(rows, crossfit_bias, f"{tag} per-class bias{label}, 2-fold cross-fitted (honest)")
-        score_predictions(rows, crossfit_tau, f"{tag} logit adjustment tau/dim{label}, 2-fold cross-fitted (honest)")
-    taus = fit_taus(rows, constrained, priors, np.arange(len(rows)))
-    json.dump(taus, open(run / "taus.json", "w"), indent=1)
-    print("taus fitted on full holdout:", taus)
+    results = {}
+    for constraints in (False, True):
+        source = constrain(probs, categories) if constraints else probs
+        for method in ("raw", "bias", "tau"):
+            answers = {}
+            for fit_index, eval_index in folds:
+                config = {"constraints": False, "method": method, "priors": {d: priors[d].tolist() for d in DIMENSIONS}}
+                if method == "bias":
+                    config["biases"] = {d: v.tolist() for d, v in fit_biases(rows, source, fit_index).items()}
+                if method == "tau":
+                    config["taus"] = fit_taus(rows, source, priors, fit_index)
+                sub = {d: source[d][eval_index] for d in DIMENSIONS}
+                answers.update(finalize([ids[i] for i in eval_index], sub, [categories[i] for i in eval_index], config))
+            label = f"{method}{' + constraints' if constraints else ''}"
+            metrics = score_predictions(rows, answers, f"{tag} {label}, 2-fold cross-fitted on holdout (honest)")
+            results[(constraints, method)] = metrics["overall"]["f1_macro"]
+    (constraints, method), best = max(results.items(), key=lambda kv: kv[1])
+    print("cross-fitted macro-F1:", {f"{m}{'+c' if c else ''}": round(v, 4) for (c, m), v in results.items()})
+    print(f"chosen: method={method}, constraints={constraints} ({best:.4f})")
+    source = constrain(probs, categories) if constraints else probs
+    config = {"constraints": constraints, "method": method, "priors": {d: priors[d].tolist() for d in DIMENSIONS},
+              "crossfit_macro_f1": {f"{m}{'+c' if c else ''}": v for (c, m), v in results.items()}}
+    if method == "bias":
+        config["biases"] = {d: v.tolist() for d, v in fit_biases(rows, source, np.arange(len(rows))).items()}
+    if method == "tau":
+        config["taus"] = fit_taus(rows, source, priors, np.arange(len(rows)))
+    json.dump(config, open(run / "postproc.json", "w"), indent=1)
 
-    biases = fit_biases(rows, probs, np.arange(len(rows)))
-    json.dump({d: biases[d].tolist() for d in DIMENSIONS}, open(run / "biases.json", "w"), indent=1)
     for part in ("dev", "final"):
         path = run / f"{part}_probs.npz"
         if path.exists():
             part_ids, part_probs = load_probs(path)
+            csv = DATA_DIR / "dev.csv" if part == "dev" else DATA_DIR / "final" / "final.csv"
+            cats = read_part(csv).set_index("image_id").loc[part_ids, "category"].tolist()
             with open(run / f"{part}_calibrated.jsonl", "w") as out:
-                for image_id, answer in biased_answers(part_ids, part_probs, biases).items():
+                for image_id, answer in finalize(part_ids, part_probs, cats, config).items():
                     out.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")
             print(f"wrote {run / f'{part}_calibrated.jsonl'}")
 

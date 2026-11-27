@@ -684,6 +684,10 @@ def main(model_dir):
     model.print_trainable_parameters()
     classifier = Classifier(model, processor)
 
+    json.dump({"image_size": IMAGE_SIZE, "lora_r": LORA_R, "lr_lora": LR_LORA, "lr_head": LR_HEAD, "epochs": EPOCHS,
+               "batch": BATCH, "accum": ACCUM, "perspective_smoothing": PERSPECTIVE_SMOOTHING, "prompt": PROMPT,
+               "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION},
+              open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
     total_steps = max(1, int(steps_per_epoch * EPOCHS))
@@ -695,9 +699,15 @@ def main(model_dir):
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: min(1.0, (s + 1) / max(1, int(0.05 * total_steps))) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total_steps)))
     )
-    step, started, running = 0, time.time(), []
+    step, started, running, epoch = 0, time.time(), [], 0
     classifier.train()
     while step < total_steps:
+        if epoch > 0:
+            p_epoch, _ = predict(classifier, processor, device, holdout_rows)
+            for variant in ("query", "pooled"):
+                score_predictions(holdout_rows, answers_from(holdout_rows, p_epoch[variant]),
+                                  f"lora after epoch {epoch} of {EPOCHS} heads={variant} img{IMAGE_SIZE} lr{LR_LORA}")
+        epoch += 1
         for batch_index, batch in enumerate(length_batches(examples, BATCH)):
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             logits = classifier(batch_inputs(processor, device, batch))
@@ -755,6 +765,59 @@ def main(model_dir):
                 out.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")
 
 
+"""Post-processing shared by calibrate.py (which picks it) and predict.py (which applies exactly the same thing).
+
+A config (postproc.json) holds the method chosen by 2-fold cross-fitting on the holdout:
+- "constraints": soft guideline/data constraints (probabilities multiplied by SOFT, not zeroed, so a rare valid
+  case can still win when the model is confident);
+- "method": "raw", "bias" (one additive log-bias per class) or "tau" (logit adjustment, one strength per dimension);
+- the fitted biases or taus, and the train class priors used by "tau".
+"""
+
+import numpy as np
+
+
+
+SOFT = 0.05
+NO_PERSON_SUBJECTS = {"accessories", "logo", "placeholder", "energy_label"}
+FOOD_CATEGORY = "Beauty & Supermarket"
+
+
+def constrain(probs, categories):
+    """Soft constraints: nutritional_info outside Beauty & Supermarket (0/9,121 human cells in train); text_language
+    none under nutritional_info (0/565); a person on accessories/logo/placeholder/energy_label (0 in train)."""
+    out = {d: probs[d].copy() for d in DIMENSIONS}
+    tc, tl, subj, ind = (CLASSES[d] for d in ("text_classification", "text_language", "subject", "individuals"))
+    not_food = np.array([c != FOOD_CATEGORY for c in categories])
+    out["text_classification"][not_food, tc.index("nutritional_info")] *= SOFT
+    nutrition = out["text_classification"].argmax(1) == tc.index("nutritional_info")
+    out["text_language"][nutrition, tl.index("none")] *= SOFT
+    no_person = np.isin(np.array(subj)[out["subject"].argmax(1)], list(NO_PERSON_SUBJECTS))
+    out["individuals"][no_person, ind.index("individual_present")] *= SOFT
+    return out
+
+
+def scores(probs, config):
+    """Per-dimension decision scores after the configured adjustment (argmax gives the class)."""
+    out = {}
+    for d in DIMENSIONS:
+        s = np.log(probs[d] + 1e-9)
+        if config.get("method") == "bias":
+            s = s + np.array(config["biases"][d])
+        elif config.get("method") == "tau":
+            s = s - config["taus"][d] * np.log(np.array(config["priors"][d]))
+        out[d] = s
+    return out
+
+
+def finalize(ids, probs, categories, config):
+    """{image_id: {dimension: class}} with the configured constraints and adjustment."""
+    if config.get("constraints"):
+        probs = constrain(probs, categories)
+    s = scores(probs, config)
+    return {image_id: {d: CLASSES[d][int(s[d][i].argmax())] for d in DIMENSIONS} for i, image_id in enumerate(ids)}
+
+
 """Standalone inference: images -> Apertus image tokens -> one forward pass -> 6 heads -> calibrated classes.
 
 Usage (on a GPU):
@@ -778,11 +841,15 @@ import torch
 
 
 
-def predict_main(model_dir, csv, run, out, image_size=384):
+
+def predict_main(model_dir, csv, run, out, image_size=None):
     import transformers
     from peft import PeftModel
 
     run, out = Path(run), Path(out)
+    if image_size is None:
+        image_size = json.load(open(run / "run_config.json"))["image_size"] if (run / "run_config.json").exists() else 384
+    print("image size from run config:", image_size, flush=True)
     out.mkdir(parents=True, exist_ok=True)
     rows = read_part(csv)
     part = Path(csv).stem
@@ -813,11 +880,12 @@ def predict_main(model_dir, csv, run, out, image_size=384):
     probs = all_probs[variant]
     print("heads used:", variant)
 
-    biases = json.load(open(run / "biases.json")) if (run / "biases.json").exists() else {d: [0.0] * len(CLASSES[d]) for d in DIMENSIONS}
+    config = json.load(open(run / "postproc.json")) if (run / "postproc.json").exists() else {"constraints": False, "method": "raw"}
+    print("post-processing:", {k: config.get(k) for k in ("method", "constraints")}, flush=True)
     np.savez(out / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)
+    answers = finalize(rows["image_id"].tolist(), probs, rows["category"].tolist(), config)
     with open(out / f"{part}.jsonl", "w") as handle:
-        for i, image_id in enumerate(rows["image_id"]):
-            answer = {d: CLASSES[d][int((np.log(probs[d][i] + 1e-9) + np.array(biases[d])).argmax())] for d in DIMENSIONS}
+        for image_id, answer in answers.items():
             handle.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")
     total = time.time() - started
     print(json.dumps({

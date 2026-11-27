@@ -18,14 +18,18 @@ import torch
 
 from common import CLASSES, DIMENSIONS, prepared_jpeg, read_part
 from imagetokens import encode_row, load_vision_tokenizer
+from postprocess import finalize
 from train_lora import TOKENS, Classifier, context, predict
 
 
-def predict_main(model_dir, csv, run, out, image_size=384):
+def predict_main(model_dir, csv, run, out, image_size=None):
     import transformers
     from peft import PeftModel
 
     run, out = Path(run), Path(out)
+    if image_size is None:
+        image_size = json.load(open(run / "run_config.json"))["image_size"] if (run / "run_config.json").exists() else 384
+    print("image size from run config:", image_size, flush=True)
     out.mkdir(parents=True, exist_ok=True)
     rows = read_part(csv)
     part = Path(csv).stem
@@ -56,11 +60,12 @@ def predict_main(model_dir, csv, run, out, image_size=384):
     probs = all_probs[variant]
     print("heads used:", variant)
 
-    biases = json.load(open(run / "biases.json")) if (run / "biases.json").exists() else {d: [0.0] * len(CLASSES[d]) for d in DIMENSIONS}
+    config = json.load(open(run / "postproc.json")) if (run / "postproc.json").exists() else {"constraints": False, "method": "raw"}
+    print("post-processing:", {k: config.get(k) for k in ("method", "constraints")}, flush=True)
     np.savez(out / f"{part}_probs.npz", ids=np.array(rows["image_id"].tolist()), **probs)
+    answers = finalize(rows["image_id"].tolist(), probs, rows["category"].tolist(), config)
     with open(out / f"{part}.jsonl", "w") as handle:
-        for i, image_id in enumerate(rows["image_id"]):
-            answer = {d: CLASSES[d][int((np.log(probs[d][i] + 1e-9) + np.array(biases[d])).argmax())] for d in DIMENSIONS}
+        for image_id, answer in answers.items():
             handle.write(json.dumps({"image_id": image_id, "answer": answer}) + "\n")
     total = time.time() - started
     print(json.dumps({

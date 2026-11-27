@@ -682,6 +682,10 @@ def main(model_dir):
     model.print_trainable_parameters()
     classifier = Classifier(model, processor)
 
+    json.dump({"image_size": IMAGE_SIZE, "lora_r": LORA_R, "lr_lora": LR_LORA, "lr_head": LR_HEAD, "epochs": EPOCHS,
+               "batch": BATCH, "accum": ACCUM, "perspective_smoothing": PERSPECTIVE_SMOOTHING, "prompt": PROMPT,
+               "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION},
+              open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
     total_steps = max(1, int(steps_per_epoch * EPOCHS))
@@ -693,9 +697,15 @@ def main(model_dir):
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: min(1.0, (s + 1) / max(1, int(0.05 * total_steps))) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total_steps)))
     )
-    step, started, running = 0, time.time(), []
+    step, started, running, epoch = 0, time.time(), [], 0
     classifier.train()
     while step < total_steps:
+        if epoch > 0:
+            p_epoch, _ = predict(classifier, processor, device, holdout_rows)
+            for variant in ("query", "pooled"):
+                score_predictions(holdout_rows, answers_from(holdout_rows, p_epoch[variant]),
+                                  f"lora after epoch {epoch} of {EPOCHS} heads={variant} img{IMAGE_SIZE} lr{LR_LORA}")
+        epoch += 1
         for batch_index, batch in enumerate(length_batches(examples, BATCH)):
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             logits = classifier(batch_inputs(processor, device, batch))
