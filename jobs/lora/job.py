@@ -430,6 +430,7 @@ NO_VQ = os.environ.get("NO_VQ", "0") == "1"
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
+ON_CHECKPOINT = []  # callbacks(path) run after each saved checkpoint, e.g. an upload, so a cancelled job keeps its epochs
 OCR_TEXT = {}
 EXTRA_IDS = {}
 
@@ -912,7 +913,13 @@ def main(model_dir):
                         "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, checkpoint / "heads.pt")
             if classifier.adapter is not None:
                 torch.save({"project": classifier.adapter.project.state_dict(), "gain": classifier.adapter.gain.detach().cpu()}, checkpoint / "visual_projector.pt")
+            json.dump(json.load(open(OUT_DIR / "run_config.json")), open(checkpoint / "run_config.json", "w"), indent=1)
             print(f"checkpoint saved: {checkpoint}", flush=True)
+            for callback in ON_CHECKPOINT:
+                try:
+                    callback(checkpoint)
+                except Exception as error:
+                    print("checkpoint callback failed:", type(error).__name__, str(error)[:200], flush=True)
             p_epoch, _ = predict(classifier, processor, device, holdout_rows)
             for variant in p_epoch:
                 score_predictions(holdout_rows, answers_from(holdout_rows, p_epoch[variant]),
@@ -1031,8 +1038,9 @@ if os.environ.get("TOKENS_HF"):
                           token=os.environ.get(token_env))
         print(f"token shards from HF {repo}: {len(list((tokens_dir / repo.replace('/', '_')).rglob('*.npz')))}", flush=True)
     TOKENS_DIR = str(tokens_dir)
-main(model_dir)
 api = HfApi()
 api.create_repo(RUN_REPO, private=True, exist_ok=True)
+ON_CHECKPOINT.append(lambda path: api.upload_folder(folder_path=str(path), repo_id=RUN_REPO, path_in_repo=f"{RUN_NAME}/{path.name}"))
+main(model_dir)
 api.upload_folder(folder_path=str(OUT_DIR), repo_id=RUN_REPO, path_in_repo=RUN_NAME)
 print("uploaded to", RUN_REPO, RUN_NAME)
