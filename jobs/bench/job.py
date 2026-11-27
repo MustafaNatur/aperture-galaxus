@@ -14,6 +14,10 @@
 # ]
 # ///
 import os
+
+# Before torch loads: avoids fragmentation OOMs on long-sequence batches (run 2B died at 134 GB allocated).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+import os
 import subprocess
 import sys
 import zipfile
