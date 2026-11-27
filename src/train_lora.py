@@ -190,13 +190,12 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
     for start in range(0, len(order), batch_size):
         index = order[start : start + batch_size]
         batch = [(records[i], False) for i in index]
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"))
+        logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"))
         for d, l in zip(DIMENSIONS, logits):
             probs[d][index] = F.softmax(l.float(), -1).cpu().numpy()
     torch.cuda.synchronize()
     seconds = time.time() - started
-    print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s (language model only; image tokens cached)", flush=True)
+    print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s ({'cached image tokens, language model only' if TOKENS else 'raw images, includes image encoding'})", flush=True)
     classifier.train()
     return probs, len(records) / max(seconds, 1e-9)
 
@@ -214,8 +213,7 @@ def extract_frozen(model, processor, device, rows_by_part, out_dir, batch_size=P
         for start in range(0, len(order), batch_size):
             index = order[start : start + batch_size]
             inputs = batch_inputs(processor, device, [(records[i], mirrored) for i in index])
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                states = backbone(model)(**inputs, output_hidden_states=True, use_cache=False).hidden_states
+            states = backbone(model)(**inputs, output_hidden_states=True, use_cache=False).hidden_states
             n = len(states) - 1
             last = inputs["attention_mask"].sum(1) - 1
             rows_i = torch.arange(len(index), device=last.device)
@@ -290,8 +288,7 @@ def main(model_dir):
     while step < total_steps:
         for batch_index, batch in enumerate(length_batches(examples, BATCH)):
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = classifier(batch_inputs(processor, device, batch))
+            logits = classifier(batch_inputs(processor, device, batch))
             losses = [F.cross_entropy(l.float(), y[:, k], ignore_index=-100) for k, l in enumerate(logits) if (y[:, k] >= 0).any()]
             loss = torch.stack(losses).mean() / ACCUM
             loss.backward()
