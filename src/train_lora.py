@@ -48,6 +48,7 @@ SIGLIP_DENSE = os.environ.get("SIGLIP_DENSE", "0") == "1"
 NO_VQ = os.environ.get("NO_VQ", "0") == "1"
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
+FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
 OCR_TEXT = {}
 EXTRA_IDS = {}
 
@@ -385,20 +386,39 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
     classifier.eval()
     records = rows.to_dict("records")
     order = sorted(range(len(records)), key=lambda i: seq_len(records[i]))
-    probs = {v: {d: np.zeros((len(records), len(CLASSES[d])), np.float32) for d in DIMENSIONS} for v in ("query", "pooled")}
+    tta = FLIP_TTA and TOKENS and (NO_VQ or all(r["image_id"] + "_m" in TOKENS for r in records))
+    variants = ("query", "pooled") + (("query_flip", "pooled_flip") if tta else ())
+    probs = {v: {d: np.zeros((len(records), len(CLASSES[d])), np.float32) for d in DIMENSIONS} for v in variants}
     torch.cuda.synchronize()
     started = time.time()
     for start in range(0, len(order), batch_size):
         index = order[start : start + batch_size]
-        batch = [(records[i], False) for i in index]
-        logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"), batch)
-        for variant in ("query", "pooled"):
-            for d, l in zip(DIMENSIONS, logits[variant]):
-                probs[variant][d][index] = F.softmax(l.float(), -1).cpu().numpy()
+        for mirrored in ((False, True) if tta else (False,)):
+            batch = [(records[i], mirrored) for i in index]
+            logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"), batch)
+            for variant in ("query", "pooled"):
+                for d, l in zip(DIMENSIONS, logits[variant]):
+                    probs[variant + ("_flip" if mirrored else "")][d][index] = F.softmax(l.float(), -1).cpu().numpy()
     torch.cuda.synchronize()
     seconds = time.time() - started
     print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s ({'cached image tokens, language model only' if TOKENS else 'raw images, includes image encoding'})", flush=True)
     probs["avg"] = {d: (probs["query"][d] + probs["pooled"][d]) / 2 for d in DIMENSIONS}
+    if tta:
+        # Flip test-time augmentation: the mirrored view's perspective is swapped back (left<->right); mirror-invariant
+        # dimensions are averaged; text dimensions keep the original view only (mirrored text is garbled).
+        swap = [CLASSES["perspective"].index(MIRRORED_PERSPECTIVES.get(c, c)) for c in CLASSES["perspective"]]
+        for variant in ("query", "pooled"):
+            flip = probs.pop(variant + "_flip")
+            merged = {}
+            for d in DIMENSIONS:
+                if d in TEXT_DIMENSIONS:
+                    merged[d] = probs[variant][d]
+                elif d == "perspective":
+                    merged[d] = (probs[variant][d] + flip[d][:, swap]) / 2
+                else:
+                    merged[d] = (probs[variant][d] + flip[d]) / 2
+            probs[variant + "_tta"] = merged
+        probs["avg_tta"] = {d: (probs["query_tta"][d] + probs["pooled_tta"][d]) / 2 for d in DIMENSIONS}
     classifier.train()
     return probs, len(records) / max(seconds, 1e-9)
 
@@ -513,7 +533,7 @@ def main(model_dir):
                 torch.save({"project": classifier.adapter.project.state_dict(), "gain": classifier.adapter.gain.detach().cpu()}, checkpoint / "visual_projector.pt")
             print(f"checkpoint saved: {checkpoint}", flush=True)
             p_epoch, _ = predict(classifier, processor, device, holdout_rows)
-            for variant in ("query", "pooled"):
+            for variant in p_epoch:
                 score_predictions(holdout_rows, answers_from(holdout_rows, p_epoch[variant]),
                                   f"lora after epoch {epoch} of {EPOCHS} heads={variant} img{IMAGE_SIZE} lr{LR_LORA}")
         epoch += 1
