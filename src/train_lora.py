@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from synth import draw_overlay
 from common import CLASSES, DATA_DIR, DIMENSIONS, FOLD, NFOLDS, MIRRORED_PERSPECTIVES, PROMPT, frozen_split, opaque_rgb_on_white, prepared_jpeg, read_part, score_predictions
 from imagetokens import load_shards
 
@@ -41,6 +42,9 @@ FROZEN_FEATS = os.environ.get("FROZEN_FEATS", "0") == "1"
 PRED_BATCH = int(os.environ.get("PRED_BATCH", "16"))
 PERSPECTIVE_SMOOTHING = float(os.environ.get("PERSPECTIVE_SMOOTHING", "0.1"))
 PERSPECTIVE_WEIGHT = float(os.environ.get("PERSPECTIVE_WEIGHT", "1.0"))  # loss weight of the perspective terms
+# SYNTH_RATE: share of text-free train images that also appear with a synthetic overlay (seal / promo sticker /
+# pictogram), labelled certification_seal / promotional_text / other; text_language is masked on those copies.
+SYNTH_RATE = float(os.environ.get("SYNTH_RATE", "0"))
 QUERIES = {d: "\n" + d.replace("_", " ") + ":" for d in DIMENSIONS}
 OCR_DIR = os.environ.get("OCR_DIR", "")
 SIGLIP = os.environ.get("SIGLIP", "0") == "1"
@@ -266,7 +270,13 @@ class VisualAdapter(nn.Module):
             self._pool = ThreadPoolExecutor(16)
         paths = list(dict.fromkeys(row["image_file"] for row, _ in batch))
         decoded = dict(zip(paths, self._pool.map(self.decode, paths)))
-        return [ImageOps.mirror(decoded[row["image_file"]]) if mirrored else decoded[row["image_file"]] for row, mirrored in batch]
+        out = []
+        for row, mirrored in batch:
+            image = decoded[row["image_file"]]
+            if row.get("synth"):
+                image = draw_overlay(image, row["synth"], row["synth_seed"])
+            out.append(ImageOps.mirror(image) if mirrored else image)
+        return out
 
     def forward(self, batch):
         device = self.project[0].weight.device
@@ -412,6 +422,8 @@ def targets(row, mirrored=False):
     if row.get("pseudo"):
         return [-100] * len(DIMENSIONS)
     out = []
+    if row.get("synth"):
+        row = dict(row, text_language_source="synthetic")  # the overlay adds text the label did not cover
     for dimension in DIMENSIONS:
         if mirrored and dimension in TEXT_DIMENSIONS and has_text(row):
             out.append(-100)
@@ -431,6 +443,21 @@ def mirrorable(row):
         and row["text_classification"] == "none"
         and row["text_language"] == "none"
     )
+
+
+def synthetic_examples(records):
+    """Copies of text-free, human-labelled images with a synthetic overlay; seal-heavy mix (the weakest class)."""
+    rng = random.Random(SEED + 7)
+    out = []
+    for row in records:
+        if not (row["text_classification_source"] == "human" and row["text_classification"] == "none"
+                and row["text_classification_relevant"] == "true" and row["text_language"] == "none"):
+            continue
+        if rng.random() >= SYNTH_RATE:
+            continue
+        kind = rng.choices(["certification_seal", "promotional_text", "other"], weights=[0.5, 0.25, 0.25])[0]
+        out.append((dict(row, synth=kind, synth_seed=rng.randrange(1 << 30), text_classification=kind), False))
+    return out
 
 
 def training_examples(rows):
@@ -800,13 +827,18 @@ def main(model_dir):
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
                "siglip_dense": SIGLIP_DENSE, "soft_grid": SOFT_GRID, "siglip_pad": SIGLIP_PAD, "siglip_tiles": SIGLIP_TILES,
-               "rare_target": RARE_TARGET, "max_repeats": MAX_REPEATS, "perspective_weight": PERSPECTIVE_WEIGHT, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
+               "rare_target": RARE_TARGET, "max_repeats": MAX_REPEATS, "perspective_weight": PERSPECTIVE_WEIGHT, "synth_rate": SYNTH_RATE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
                "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS,
                "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT,
                "pseudo_file": PSEUDO_FILE, "pseudo_weight": PSEUDO_WEIGHT, "pseudo_min_conf": PSEUDO_MIN_CONF},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
+    if SYNTH_RATE > 0:
+        synthetic = synthetic_examples(train_rows.to_dict("records"))
+        examples += synthetic
+        print(f"synthetic overlays: {len(synthetic)} examples "
+              f"({sum(r['synth'] == 'certification_seal' for r, _ in synthetic)} seals)", flush=True)
     if PSEUDO_FILE:
         load_pseudo(PSEUDO_FILE)
         dev = read_part(DATA_DIR / "dev.csv")

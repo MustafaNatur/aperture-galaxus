@@ -416,6 +416,109 @@ def load_shards(paths, image_size=None):
     return out
 
 
+"""Synthetic overlays for the rarest text_classification classes (certification_seal, promotional_text, other).
+
+The guideline defines these classes as elements added digitally on top of the photo, so pasting a generated seal,
+promo sticker or pictogram onto a text-free product image yields a faithful labelled example. text_language is masked
+on these copies (the overlay adds text the original label did not cover).
+"""
+
+import math
+import random
+
+from PIL import Image, ImageDraw, ImageFont
+
+SEAL_WORDS = ["BIO", "TÜV", "CE", "VEGAN", "FSC", "ECO", "GOTS", "OEKO-TEX", "SWISS MADE", "FAIRTRADE", "TESTSIEGER",
+              "GUT", "SEHR GUT", "IP68", "RECYCLED", "GLUTENFREI", "ORGANIC", "MSC", "NATRUE", "100% BIO", "TOP 2026",
+              "DERMATEST", "BPA FREE", "EU ECO", "QUALITÄT", "Gold Award", "Best Buy"]
+PROMO_WORDS = ["NEU", "NEW", "-20%", "-30%", "SALE", "AKTION", "TOP", "BESTSELLER", "2 für 1", "GRATIS", "NOUVEAU",
+               "NUOVO", "LIMITED", "HOT", "%", "-50%", "ONLY TODAY", "NEW LOOK", "XXL PACK", "+25% GRATIS"]
+COLORS = [(34, 139, 34), (0, 92, 175), (200, 30, 45), (212, 160, 23), (20, 20, 20), (255, 255, 255), (230, 110, 0),
+          (90, 40, 140), (0, 150, 160)]
+OVERLAY_CLASSES = ("certification_seal", "promotional_text", "other")
+
+
+def _font(size):
+    try:
+        return ImageFont.load_default(size=max(8, int(size)))
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _text(draw, center, words, size, fill):
+    font = _font(size)
+    lines = words.split(" ") if len(words) > 9 and " " in words else [words]
+    heights = [draw.textbbox((0, 0), line, font=font)[3] for line in lines]
+    y = center[1] - sum(heights) / 2
+    for line, h in zip(lines, heights):
+        w = draw.textbbox((0, 0), line, font=font)[2]
+        draw.text((center[0] - w / 2, y), line, font=font, fill=fill)
+        y += h
+
+
+def _contrast(color):
+    return (255, 255, 255) if sum(color) < 400 else (20, 20, 20)
+
+
+def draw_overlay(image, kind, seed):
+    """A copy of `image` with one synthetic overlay of `kind` near a random corner."""
+    rng = random.Random(seed)
+    image = image.convert("RGB").copy()
+    w, h = image.size
+    s = int(min(w, h) * rng.uniform(0.14, 0.3))
+    if s < 12:
+        return image
+    margin = int(min(w, h) * 0.03)
+    x = rng.choice([margin, w - s - margin, rng.randint(margin, max(margin, w - s - margin))])
+    y = rng.choice([margin, h - s - margin])
+    box = (x, y, x + s, y + s)
+    draw = ImageDraw.Draw(image)
+    color = rng.choice(COLORS)
+    ink = _contrast(color)
+    center = (x + s / 2, y + s / 2)
+    if kind == "certification_seal":
+        if rng.random() < 0.6:
+            draw.ellipse(box, fill=color, outline=ink, width=max(1, s // 25))
+            inner = s * 0.12
+            draw.ellipse((x + inner, y + inner, x + s - inner, y + s - inner), outline=ink, width=max(1, s // 40))
+        else:
+            draw.rounded_rectangle(box, radius=s // 6, fill=color, outline=ink, width=max(1, s // 25))
+        if rng.random() < 0.5:  # a leaf/check mark
+            draw.line([(x + s * 0.3, y + s * 0.3), (x + s * 0.45, y + s * 0.42), (x + s * 0.7, y + s * 0.22)], fill=ink, width=max(1, s // 18))
+            _text(draw, (center[0], y + s * 0.68), rng.choice(SEAL_WORDS), s * 0.16, ink)
+        else:
+            _text(draw, center, rng.choice(SEAL_WORDS), s * 0.2, ink)
+    elif kind == "promotional_text":
+        if rng.random() < 0.5:  # starburst
+            points = []
+            for k in range(24):
+                r = s / 2 * (1.0 if k % 2 == 0 else 0.78)
+                a = 2 * math.pi * k / 24
+                points.append((center[0] + r * math.cos(a), center[1] + r * math.sin(a)))
+            draw.polygon(points, fill=color)
+        else:
+            bh = int(s * rng.uniform(0.35, 0.55))
+            draw.rectangle((x, y + (s - bh) // 2, x + s, y + (s + bh) // 2), fill=color)
+        _text(draw, center, rng.choice(PROMO_WORDS), s * 0.22, ink)
+    else:  # other: a pictogram without words
+        draw.ellipse(box, fill=color) if rng.random() < 0.5 else draw.rounded_rectangle(box, radius=s // 5, fill=color)
+        shape = rng.randrange(4)
+        lw = max(2, s // 12)
+        if shape == 0:  # recycling-like triangle of arrows
+            pts = [(center[0], y + s * 0.2), (x + s * 0.2, y + s * 0.78), (x + s * 0.8, y + s * 0.78)]
+            draw.line(pts + [pts[0]], fill=ink, width=lw)
+        elif shape == 1:  # drop
+            draw.ellipse((x + s * 0.33, y + s * 0.4, x + s * 0.67, y + s * 0.78), fill=ink)
+            draw.polygon([(center[0], y + s * 0.18), (x + s * 0.35, y + s * 0.55), (x + s * 0.65, y + s * 0.55)], fill=ink)
+        elif shape == 2:  # snowflake / sun lines
+            for k in range(6):
+                a = math.pi * k / 3
+                draw.line([center, (center[0] + s * 0.35 * math.cos(a), center[1] + s * 0.35 * math.sin(a))], fill=ink, width=lw)
+        else:  # check in circle
+            draw.line([(x + s * 0.28, y + s * 0.52), (x + s * 0.45, y + s * 0.68), (x + s * 0.74, y + s * 0.32)], fill=ink, width=lw)
+    return image
+
+
 """LoRA finetune of Apertus v1.5 8B with one-pass classification heads (no text generation).
 
 One forward pass per image reads [task prompt, image, product context]. The final-layer hidden state of the last
@@ -441,6 +544,7 @@ from torch import nn
 
 
 
+
 SEED = 3407
 EPOCHS = float(os.environ.get("EPOCHS", "2"))
 LIMIT = int(os.environ.get("LIMIT", "0"))
@@ -459,6 +563,9 @@ FROZEN_FEATS = os.environ.get("FROZEN_FEATS", "0") == "1"
 PRED_BATCH = int(os.environ.get("PRED_BATCH", "16"))
 PERSPECTIVE_SMOOTHING = float(os.environ.get("PERSPECTIVE_SMOOTHING", "0.1"))
 PERSPECTIVE_WEIGHT = float(os.environ.get("PERSPECTIVE_WEIGHT", "1.0"))  # loss weight of the perspective terms
+# SYNTH_RATE: share of text-free train images that also appear with a synthetic overlay (seal / promo sticker /
+# pictogram), labelled certification_seal / promotional_text / other; text_language is masked on those copies.
+SYNTH_RATE = float(os.environ.get("SYNTH_RATE", "0"))
 QUERIES = {d: "\n" + d.replace("_", " ") + ":" for d in DIMENSIONS}
 OCR_DIR = os.environ.get("OCR_DIR", "")
 SIGLIP = os.environ.get("SIGLIP", "0") == "1"
@@ -684,7 +791,13 @@ class VisualAdapter(nn.Module):
             self._pool = ThreadPoolExecutor(16)
         paths = list(dict.fromkeys(row["image_file"] for row, _ in batch))
         decoded = dict(zip(paths, self._pool.map(self.decode, paths)))
-        return [ImageOps.mirror(decoded[row["image_file"]]) if mirrored else decoded[row["image_file"]] for row, mirrored in batch]
+        out = []
+        for row, mirrored in batch:
+            image = decoded[row["image_file"]]
+            if row.get("synth"):
+                image = draw_overlay(image, row["synth"], row["synth_seed"])
+            out.append(ImageOps.mirror(image) if mirrored else image)
+        return out
 
     def forward(self, batch):
         device = self.project[0].weight.device
@@ -830,6 +943,8 @@ def targets(row, mirrored=False):
     if row.get("pseudo"):
         return [-100] * len(DIMENSIONS)
     out = []
+    if row.get("synth"):
+        row = dict(row, text_language_source="synthetic")  # the overlay adds text the label did not cover
     for dimension in DIMENSIONS:
         if mirrored and dimension in TEXT_DIMENSIONS and has_text(row):
             out.append(-100)
@@ -849,6 +964,21 @@ def mirrorable(row):
         and row["text_classification"] == "none"
         and row["text_language"] == "none"
     )
+
+
+def synthetic_examples(records):
+    """Copies of text-free, human-labelled images with a synthetic overlay; seal-heavy mix (the weakest class)."""
+    rng = random.Random(SEED + 7)
+    out = []
+    for row in records:
+        if not (row["text_classification_source"] == "human" and row["text_classification"] == "none"
+                and row["text_classification_relevant"] == "true" and row["text_language"] == "none"):
+            continue
+        if rng.random() >= SYNTH_RATE:
+            continue
+        kind = rng.choices(["certification_seal", "promotional_text", "other"], weights=[0.5, 0.25, 0.25])[0]
+        out.append((dict(row, synth=kind, synth_seed=rng.randrange(1 << 30), text_classification=kind), False))
+    return out
 
 
 def training_examples(rows):
@@ -1218,13 +1348,18 @@ def main(model_dir):
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
                "siglip_dense": SIGLIP_DENSE, "soft_grid": SOFT_GRID, "siglip_pad": SIGLIP_PAD, "siglip_tiles": SIGLIP_TILES,
-               "rare_target": RARE_TARGET, "max_repeats": MAX_REPEATS, "perspective_weight": PERSPECTIVE_WEIGHT, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
+               "rare_target": RARE_TARGET, "max_repeats": MAX_REPEATS, "perspective_weight": PERSPECTIVE_WEIGHT, "synth_rate": SYNTH_RATE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
                "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS,
                "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT,
                "pseudo_file": PSEUDO_FILE, "pseudo_weight": PSEUDO_WEIGHT, "pseudo_min_conf": PSEUDO_MIN_CONF},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
+    if SYNTH_RATE > 0:
+        synthetic = synthetic_examples(train_rows.to_dict("records"))
+        examples += synthetic
+        print(f"synthetic overlays: {len(synthetic)} examples "
+              f"({sum(r['synth'] == 'certification_seal' for r, _ in synthetic)} seals)", flush=True)
     if PSEUDO_FILE:
         load_pseudo(PSEUDO_FILE)
         dev = read_part(DATA_DIR / "dev.csv")
