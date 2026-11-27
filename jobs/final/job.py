@@ -1446,6 +1446,88 @@ def ocr_rows(items, readers):
     return results
 
 
+# Standalone OCR worker for separate processes (EasyOCR's per-box decoding is Python, so threads serialise on the GIL).
+# It repeats ocr_image() exactly: composite on white, cap the longer side at 1024 px, readtext, sort in reading order.
+OCR_WORKER = r"""
+import json, sys
+import numpy as np
+from PIL import Image
+import easyocr
+
+reader = easyocr.Reader(["en", "de", "fr", "it", "nl"], gpu="cuda:0")
+items = json.load(open(sys.argv[1]))
+with open(sys.argv[2], "w") as out:
+    for image_id, path in items:
+        try:
+            with Image.open(path) as image:
+                if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
+                    rgb = image.convert("RGB")
+                else:
+                    rgba = image.convert("RGBA")
+                    canvas = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    canvas.alpha_composite(rgba)
+                    rgb = canvas.convert("RGB")
+            scale = 1024 / max(rgb.size)
+            if scale < 1:
+                rgb = rgb.resize((int(rgb.width * scale), int(rgb.height * scale)))
+            results = reader.readtext(np.array(rgb), detail=1, paragraph=False)
+            results.sort(key=lambda r: (min(p[1] for p in r[0]), min(p[0] for p in r[0])))
+            items_out = [{"t": t, "c": round(float(c), 3), "h": int(max(p[1] for p in b) - min(p[1] for p in b))} for b, t, c in results]
+        except Exception as error:
+            items_out = []
+            print(image_id, "OCR failed:", type(error).__name__, str(error)[:100], flush=True)
+        out.write(json.dumps([image_id, items_out]) + "\n")
+        out.flush()
+"""
+
+
+def start_ocr_processes(items, workers, work_dir="/tmp/ocr_workers"):
+    """Start `workers` OCR processes over (image_id, path) items (interleaved, so results arrive roughly in item
+    order). Returns (processes, result files); each file gets one JSON line [image_id, items] per image."""
+    import json
+    import os
+    import subprocess
+    import sys
+
+    os.makedirs(work_dir, exist_ok=True)
+    script = os.path.join(work_dir, "ocr_worker.py")
+    open(script, "w").write(OCR_WORKER)
+    processes, files = [], []
+    for k in range(workers):
+        chunk = os.path.join(work_dir, f"items_{k}.json")
+        result = os.path.join(work_dir, f"results_{k}.jsonl")
+        json.dump(items[k::workers], open(chunk, "w"))
+        open(result, "w").close()
+        processes.append(subprocess.Popen([sys.executable, script, chunk, result]))
+        files.append(result)
+    return processes, files
+
+
+def collect_ocr(processes, files, sink, to_text):
+    """Tail the workers' result files into sink[image_id] = to_text(items) until every worker has exited."""
+    import json
+    import time
+
+    handles = [open(f) for f in files]
+    while True:
+        alive = any(p.poll() is None for p in processes)
+        got = False
+        for handle in handles:
+            while True:
+                line = handle.readline()
+                if not line or not line.endswith("\n"):
+                    if line:
+                        handle.seek(handle.tell() - len(line))
+                    break
+                image_id, items = json.loads(line)
+                sink[image_id] = to_text(items)
+                got = True
+        if not alive and not got:
+            break
+        if not got:
+            time.sleep(0.02)
+
+
 """Standalone inference: images -> Apertus image tokens -> one forward pass -> 6 heads -> calibrated classes.
 
 Usage (on a GPU):
@@ -1553,22 +1635,13 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
 
         order = sorted(rows.to_dict("records"), key=seq_len)
         workers = int(os.environ.get("OCR_WORKERS", "3"))
-        readers = [make_readers()[0] for _ in range(workers)]  # same settings each; EasyOCR is partly CPU-bound
         ocr_timing = {"start": time.time()}
-
-        def run_ocr(k):
-            for row in order[k::workers]:  # interleaved, so the text arrives roughly in predict order
-                try:
-                    OCR_TEXT[row["image_id"]] = ocr_text_from_items(ocr_image(readers[k], row["image_file"]))
-                except Exception as error:
-                    OCR_TEXT[row["image_id"]] = ""
-                    print(row["image_id"], "OCR failed:", type(error).__name__, str(error)[:100], flush=True)
-
         OCR_LIVE["on"] = True
-        ocr_threads = [threading.Thread(target=run_ocr, args=(k,), daemon=True) for k in range(workers)]
-        for t in ocr_threads:
-            t.start()
-        ocr_thread = ocr_threads
+        # Separate processes (EasyOCR's per-box decoding holds the GIL, so threads barely helped: 4.2 -> 4.8 img/s).
+        processes, files = start_ocr_processes([(r["image_id"], r["image_file"]) for r in order], workers)
+        collector = threading.Thread(target=collect_ocr, args=(processes, files, OCR_TEXT, ocr_text_from_items), daemon=True)
+        collector.start()
+        ocr_thread = [collector]
     infer_tta = os.environ.get("INFER_TTA", "1") != "0"
     set_flip_tta(infer_tta)
     del vision_tokenizer

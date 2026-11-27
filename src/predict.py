@@ -21,7 +21,7 @@ from common import CLASSES, DIMENSIONS, prepared_jpeg, read_part
 from imagetokens import conversation, encode_row, load_vision_tokenizer
 from postprocess import finalize
 from train_lora import OCR_LIVE, OCR_TEXT, TOKENS, Classifier, configure, context, load_adapter_state, ocr_text_from_items, predict, seq_len, set_flip_tta, set_image_span  # noqa: E501
-from ocr import make_readers, ocr_image
+from ocr import collect_ocr, make_readers, ocr_image, start_ocr_processes
 
 
 def to_fp8(model):
@@ -105,22 +105,13 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
 
         order = sorted(rows.to_dict("records"), key=seq_len)
         workers = int(os.environ.get("OCR_WORKERS", "3"))
-        readers = [make_readers()[0] for _ in range(workers)]  # same settings each; EasyOCR is partly CPU-bound
         ocr_timing = {"start": time.time()}
-
-        def run_ocr(k):
-            for row in order[k::workers]:  # interleaved, so the text arrives roughly in predict order
-                try:
-                    OCR_TEXT[row["image_id"]] = ocr_text_from_items(ocr_image(readers[k], row["image_file"]))
-                except Exception as error:
-                    OCR_TEXT[row["image_id"]] = ""
-                    print(row["image_id"], "OCR failed:", type(error).__name__, str(error)[:100], flush=True)
-
         OCR_LIVE["on"] = True
-        ocr_threads = [threading.Thread(target=run_ocr, args=(k,), daemon=True) for k in range(workers)]
-        for t in ocr_threads:
-            t.start()
-        ocr_thread = ocr_threads
+        # Separate processes (EasyOCR's per-box decoding holds the GIL, so threads barely helped: 4.2 -> 4.8 img/s).
+        processes, files = start_ocr_processes([(r["image_id"], r["image_file"]) for r in order], workers)
+        collector = threading.Thread(target=collect_ocr, args=(processes, files, OCR_TEXT, ocr_text_from_items), daemon=True)
+        collector.start()
+        ocr_thread = [collector]
     infer_tta = os.environ.get("INFER_TTA", "1") != "0"
     set_flip_tta(infer_tta)
     del vision_tokenizer
