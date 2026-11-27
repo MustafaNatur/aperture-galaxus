@@ -21,7 +21,11 @@ from pathlib import Path
 DATA = Path("/data/galaxus")
 if not (DATA / "train.csv").exists():
     DATA.mkdir(parents=True, exist_ok=True)
-    subprocess.run([sys.executable, "-m", "kaggle", "competitions", "download", "-c", "hackapertus-galaxus", "-p", str(DATA), "-q"], check=True)
+    from kaggle.api.kaggle_api_extended import KaggleApi
+
+    kaggle_api = KaggleApi()
+    kaggle_api.authenticate()
+    kaggle_api.competition_download_files("hackapertus-galaxus", path=str(DATA), quiet=True)
     for archive in DATA.glob("*.zip"):
         with zipfile.ZipFile(archive) as z:
             z.extractall(DATA)

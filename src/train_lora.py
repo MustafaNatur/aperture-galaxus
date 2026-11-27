@@ -22,6 +22,7 @@ from torch import nn
 
 from common import CLASSES, DATA_DIR, DIMENSIONS, MIRRORED_PERSPECTIVES, frozen_split, prepared_jpeg, read_part, score_predictions
 from features import TASK_PROMPT
+from imagetokens import load_shards
 
 SEED = 3407
 EPOCHS = float(os.environ.get("EPOCHS", "2"))
@@ -34,6 +35,11 @@ LR_HEAD = float(os.environ.get("LR_HEAD", "1e-3"))
 LORA_R = int(os.environ.get("LORA_R", "16"))
 RARE_TARGET, MAX_REPEATS = 200, 3
 OUT_DIR = Path(os.environ.get("OUT_DIR", "/data/run"))
+TOKENS_DIR = os.environ.get("TOKENS_DIR", "")
+GRAD_CKPT = os.environ.get("GRAD_CKPT", "1") == "1"
+FROZEN_FEATS = os.environ.get("FROZEN_FEATS", "0") == "1"
+PRED_BATCH = int(os.environ.get("PRED_BATCH", "16"))
+TOKENS = {}
 
 
 def context(row):
@@ -78,7 +84,7 @@ def training_examples(rows):
         rarest = min((counts[k] for k in human), default=RARE_TARGET)
         repeat = min(MAX_REPEATS, max(1, math.ceil(RARE_TARGET / rarest)))
         examples += [(row, False)] * repeat
-        if mirrorable(row):
+        if mirrorable(row) and (not TOKENS or row["image_id"] + "_m" in TOKENS):
             examples.append((row, True))
     return examples
 
@@ -111,8 +117,23 @@ class Classifier(nn.Module):
         return [head(pooled.to(head.weight.device)) for head in self.heads]
 
 
+def token_batch(device, batch, pad_id):
+    """Right-padded batch from cached token ids (image codes already in place): no image work at all."""
+    seqs = [TOKENS[row["image_id"] + ("_m" if mirrored else "")] for row, mirrored in batch]
+    width = max(len(s) for s in seqs)
+    ids = torch.full((len(seqs), width), pad_id, dtype=torch.long)
+    mask = torch.zeros((len(seqs), width), dtype=torch.long)
+    for i, s in enumerate(seqs):
+        ids[i, : len(s)] = torch.from_numpy(s.astype(np.int64))
+        mask[i, : len(s)] = 1
+    return {"input_ids": ids.to(device), "attention_mask": mask.to(device)}
+
+
 def batch_inputs(processor, device, batch, image_dir="/tmp/train_imgs"):
     """Tokenised, right-padded batch of chats for (row, mirrored) pairs."""
+    if TOKENS:
+        pad_id = processor.tokenizer.pad_token_id if processor.tokenizer.pad_token_id is not None else 0
+        return token_batch(device, batch, pad_id)
     os.makedirs(image_dir, exist_ok=True)
     conversations = []
     for i, (row, mirrored) in enumerate(batch):
@@ -129,23 +150,76 @@ def batch_inputs(processor, device, batch, image_dir="/tmp/train_imgs"):
     return inputs.to(device)
 
 
+def seq_len(row, mirrored=False):
+    key = row["image_id"] + ("_m" if mirrored else "")
+    return len(TOKENS[key]) if key in TOKENS else 0
+
+
+def length_batches(examples, batch_size, shuffle=True):
+    """Batches of similar length (little padding); batch order shuffled for training."""
+    if shuffle:
+        random.shuffle(examples)
+    batches = []
+    chunk = batch_size * 64
+    for start in range(0, len(examples), chunk):
+        group = sorted(examples[start : start + chunk], key=lambda e: seq_len(*e))
+        batches += [group[i : i + batch_size] for i in range(0, len(group), batch_size)]
+    if shuffle:
+        random.shuffle(batches)
+    return batches
+
+
 @torch.no_grad()
-def predict(classifier, processor, device, rows, batch_size=8):
-    """Class probabilities per dimension for rows (unmirrored)."""
+def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
+    """Class probabilities per dimension for rows (unmirrored), batched by length, returned in row order."""
     classifier.eval()
     records = rows.to_dict("records")
-    probs = {d: [] for d in DIMENSIONS}
+    order = sorted(range(len(records)), key=lambda i: seq_len(records[i]))
+    probs = {d: np.zeros((len(records), len(CLASSES[d])), np.float32) for d in DIMENSIONS}
+    torch.cuda.synchronize()
     started = time.time()
-    for start in range(0, len(records), batch_size):
-        batch = [(row, False) for row in records[start : start + batch_size]]
+    for start in range(0, len(order), batch_size):
+        index = order[start : start + batch_size]
+        batch = [(records[i], False) for i in index]
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"))
         for d, l in zip(DIMENSIONS, logits):
-            probs[d].append(F.softmax(l.float(), -1).cpu().numpy())
+            probs[d][index] = F.softmax(l.float(), -1).cpu().numpy()
+    torch.cuda.synchronize()
     seconds = time.time() - started
-    print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s", flush=True)
+    print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s (language model only; image tokens cached)", flush=True)
     classifier.train()
-    return {d: np.concatenate(v) for d, v in probs.items()}, len(records) / max(seconds, 1e-9)
+    return probs, len(records) / max(seconds, 1e-9)
+
+
+@torch.no_grad()
+def extract_frozen(model, processor, device, rows_by_part, out_dir, batch_size=PRED_BATCH):
+    """Frozen Apertus features for the free head experiments: last-token states at 4 depths + sequence mean."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model.eval()
+    for part, (rows, mirrored) in rows_by_part.items():
+        records = rows.to_dict("records")
+        order = sorted(range(len(records)), key=lambda i: seq_len(records[i], mirrored))
+        feats = None
+        started = time.time()
+        for start in range(0, len(order), batch_size):
+            index = order[start : start + batch_size]
+            inputs = batch_inputs(processor, device, [(records[i], mirrored) for i in index])
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                states = model(**inputs, output_hidden_states=True, use_cache=False).hidden_states
+            n = len(states) - 1
+            last = inputs["attention_mask"].sum(1) - 1
+            rows_i = torch.arange(len(index), device=last.device)
+            mask = inputs["attention_mask"].unsqueeze(-1).float()
+            parts = [states[k][rows_i, last].float() for k in (n // 2, 3 * n // 4, n - 4, n)]
+            parts.append((states[n // 2].float() * mask).sum(1) / mask.sum(1))
+            x = torch.cat(parts, dim=1).cpu().numpy().astype(np.float16)
+            if feats is None:
+                feats = np.zeros((len(records), x.shape[1]), np.float16)
+            feats[index] = x
+        ids = [r["image_id"] + ("_m" if mirrored else "") for r in records]
+        np.savez(out_dir / f"{part}_00000.npz", ids=np.array(ids), x=feats)
+        print(f"frozen features {part}: {len(records)} images in {time.time() - started:.0f}s", flush=True)
 
 
 def answers_from(rows, probs):
@@ -163,20 +237,32 @@ def main(model_dir):
     torch.manual_seed(SEED)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     train_rows, holdout_rows = frozen_split()
+    if TOKENS_DIR:
+        TOKENS.update(load_shards(sorted(Path(TOKENS_DIR).glob("*.npz"))))
+        keep = lambda rows: rows[rows["image_id"].isin(TOKENS)].reset_index(drop=True)
+        print(f"cached token sequences: {len(TOKENS)}; train {len(train_rows)} -> {len(keep(train_rows))}, holdout {len(holdout_rows)} -> {len(keep(holdout_rows))}")
+        train_rows, holdout_rows = keep(train_rows), keep(holdout_rows)
     if LIMIT:
         train_rows, holdout_rows = train_rows.iloc[:LIMIT], holdout_rows.iloc[: max(16, LIMIT // 4)]
     model_class = getattr(transformers, "AutoModelForMultimodalLM", None) or transformers.AutoModelForImageTextToText
     processor = transformers.AutoProcessor.from_pretrained(model_dir)
     model = model_class.from_pretrained(model_dir, dtype=torch.bfloat16, device_map={"": 0})
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.enable_input_require_grads()
+    device = torch.device("cuda:0")
+    if FROZEN_FEATS:
+        dev_rows = read_part(DATA_DIR / "dev.csv")
+        dev_rows = dev_rows[dev_rows["image_id"].isin(TOKENS)].reset_index(drop=True) if TOKENS else dev_rows
+        mirror_rows = train_rows[[mirrorable(r) and (not TOKENS or r["image_id"] + "_m" in TOKENS) for r in train_rows.to_dict("records")]].reset_index(drop=True)
+        extract_frozen(model, processor, device, {"holdout": (holdout_rows, False), "train": (train_rows, False),
+                                                  "trainmirror": (mirror_rows, True), "dev": (dev_rows, False)}, OUT_DIR / "frozen_feats")
+    if GRAD_CKPT:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.enable_input_require_grads()
     lora = LoraConfig(
         r=LORA_R, lora_alpha=LORA_R, lora_dropout=0.0, bias="none",
         target_modules=r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|up_proj|down_proj)",
     )
     model = get_peft_model(model, lora)
     model.print_trainable_parameters()
-    device = torch.device("cuda:0")
     classifier = Classifier(model, processor)
 
     examples = training_examples(train_rows)
@@ -193,9 +279,7 @@ def main(model_dir):
     step, started, running = 0, time.time(), []
     classifier.train()
     while step < total_steps:
-        random.shuffle(examples)
-        for start in range(0, len(examples), BATCH):
-            batch = examples[start : start + BATCH]
+        for batch_index, batch in enumerate(length_batches(examples, BATCH)):
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 logits = classifier(batch_inputs(processor, device, batch))
@@ -203,7 +287,7 @@ def main(model_dir):
             loss = torch.stack(losses).mean() / ACCUM
             loss.backward()
             running.append(loss.item() * ACCUM)
-            if (start // BATCH + 1) % ACCUM == 0:
+            if (batch_index + 1) % ACCUM == 0:
                 torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
                 optimizer.step()
                 scheduler.step()
@@ -226,6 +310,8 @@ def main(model_dir):
         if not csv.exists():
             continue
         rows = read_part(csv)
+        if TOKENS:
+            rows = rows[rows["image_id"].isin(TOKENS)].reset_index(drop=True)
         if LIMIT:
             rows = rows.iloc[:LIMIT]
         probs, speed = predict(classifier, processor, device, rows)

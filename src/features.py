@@ -4,16 +4,24 @@ For each image we run Apertus once on [short task prompt, image, product context
 - the hidden state of the last prompt token at several layers (where Apertus has read everything), and
 - the mean hidden state over the whole sequence at a middle layer.
 Small heads (heads.py) map these to the 41 classes. This file holds the model loading and the extraction.
+
+Weights: the official gated repo when HF_TOKEN is set; otherwise (Kaggle without secrets) a public mirror whose 21
+weight, config and tokenizer files are sha256/blob-identical to the official revision (checked 27 Nov 2026).
 """
 
+import os
 import time
 
 import numpy as np
 
-MODEL_REPO = "cpral/Apertus-V1.5-8B-ungated"
-MODEL_REVISION = "edf1139d1f62a4884604c1333f88e119544bf61a"
 OFFICIAL_REPO = "swiss-ai/Apertus-v1.5-8B"
 OFFICIAL_REVISION = "1519de0ae7f3d114879291810a58259966f64c99"
+MIRROR_REPO = "cpral/Apertus-V1.5-8B-ungated"
+MIRROR_REVISION = "edf1139d1f62a4884604c1333f88e119544bf61a"
+if os.environ.get("HF_TOKEN"):
+    MODEL_REPO, MODEL_REVISION = OFFICIAL_REPO, OFFICIAL_REVISION
+else:
+    MODEL_REPO, MODEL_REVISION = MIRROR_REPO, MIRROR_REVISION
 
 TASK_PROMPT = (
     "You classify one product image of an online shop along six dimensions: subject (what the image shows), "

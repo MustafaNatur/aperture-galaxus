@@ -22,7 +22,11 @@ from pathlib import Path
 DATA = Path("/data/galaxus")
 if not (DATA / "train.csv").exists():
     DATA.mkdir(parents=True, exist_ok=True)
-    subprocess.run([sys.executable, "-m", "kaggle", "competitions", "download", "-c", "hackapertus-galaxus", "-p", str(DATA), "-q"], check=True)
+    from kaggle.api.kaggle_api_extended import KaggleApi
+
+    kaggle_api = KaggleApi()
+    kaggle_api.authenticate()
+    kaggle_api.competition_download_files("hackapertus-galaxus", path=str(DATA), quiet=True)
     for archive in DATA.glob("*.zip"):
         with zipfile.ZipFile(archive) as z:
             z.extractall(DATA)
@@ -195,16 +199,24 @@ For each image we run Apertus once on [short task prompt, image, product context
 - the hidden state of the last prompt token at several layers (where Apertus has read everything), and
 - the mean hidden state over the whole sequence at a middle layer.
 Small heads (heads.py) map these to the 41 classes. This file holds the model loading and the extraction.
+
+Weights: the official gated repo when HF_TOKEN is set; otherwise (Kaggle without secrets) a public mirror whose 21
+weight, config and tokenizer files are sha256/blob-identical to the official revision (checked 27 Nov 2026).
 """
 
+import os
 import time
 
 import numpy as np
 
-MODEL_REPO = "cpral/Apertus-V1.5-8B-ungated"
-MODEL_REVISION = "edf1139d1f62a4884604c1333f88e119544bf61a"
 OFFICIAL_REPO = "swiss-ai/Apertus-v1.5-8B"
 OFFICIAL_REVISION = "1519de0ae7f3d114879291810a58259966f64c99"
+MIRROR_REPO = "cpral/Apertus-V1.5-8B-ungated"
+MIRROR_REVISION = "edf1139d1f62a4884604c1333f88e119544bf61a"
+if os.environ.get("HF_TOKEN"):
+    MODEL_REPO, MODEL_REVISION = OFFICIAL_REPO, OFFICIAL_REVISION
+else:
+    MODEL_REPO, MODEL_REVISION = MIRROR_REPO, MIRROR_REVISION
 
 TASK_PROMPT = (
     "You classify one product image of an online shop along six dimensions: subject (what the image shows), "
@@ -270,6 +282,85 @@ def timed(function, *args):
     return result, time.time() - started
 
 
+"""Encode each image once into Apertus's own image tokens, then train and infer on token ids only.
+
+Apertus v1.5 turns an image into discrete codes with its frozen vision tokenizer (an EMU3.5-style VQ encoder, one
+code per 16x16 pixels, run in fp32) and looks those codes up in the shared text vocabulary
+(`code + image_token_offset`). The codes are a deterministic argmax, so feeding the language model the cached vocab
+ids in place of the image placeholders is exactly what the model does internally. Encoding is therefore done once
+per image (and once per mirrored image), not once per epoch, per ablation and per prediction pass.
+"""
+
+import numpy as np
+
+SHORT_PROMPT = "Classify this product image along six dimensions."
+
+
+def load_vision_tokenizer(model_dir, device):
+    """Only Apertus's vision tokenizer (0.9 GB, fp32) plus the config, without the 8B language model."""
+    import torch
+    from safetensors.torch import load_file
+    from transformers import AutoConfig
+    from transformers.models.apertus1p5.modeling_apertus1p5 import Apertus1p5VisionTokenizerModel
+
+    config = AutoConfig.from_pretrained(model_dir)
+    tokenizer = Apertus1p5VisionTokenizerModel(config.vision_tokenizer_config)
+    state = load_file(f"{model_dir}/model-vision_tokenizer-model.safetensors")
+    state = {k.removeprefix("model.vision_tokenizer."): v for k, v in state.items()}
+    missing, unexpected = tokenizer.load_state_dict(state, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(f"vision tokenizer weights do not match: missing {missing[:5]}, unexpected {unexpected[:5]}")
+    return tokenizer.to(device=device, dtype=torch.float32).eval(), config
+
+
+def conversation(image_path, context_text):
+    return [
+        {"role": "system", "content": SHORT_PROMPT},
+        {"role": "user", "content": [{"type": "image", "url": image_path}, {"type": "text", "text": context_text}]},
+    ]
+
+
+def encode_row(processor, vision_tokenizer, config, image_path, context_text):
+    """The full prompt as token ids, with each image placeholder replaced by the image's own vocab id."""
+    import torch
+
+    inputs = processor.apply_chat_template(
+        conversation(image_path, context_text), add_generation_prompt=True, tokenize=True, return_dict=True, return_tensors="pt"
+    )
+    device = next(vision_tokenizer.parameters()).device
+    pixel_values, sizes = inputs["pixel_values"].to(device), inputs["image_sizes"]
+    with torch.no_grad():
+        codes = []
+        for image, size in zip(pixel_values, sizes):
+            image = image[None, :, : int(size[0]), : int(size[1])]
+            codes.append(vision_tokenizer.encode(image)[0].flatten() + config.image_token_offset)
+        vocab = torch.cat(codes).cpu()
+    ids = inputs["input_ids"][0].clone()
+    mask = ids == config.image_token_id
+    if int(mask.sum()) != len(vocab):
+        raise RuntimeError(f"{int(mask.sum())} image placeholders but {len(vocab)} image codes")
+    ids[mask] = vocab
+    return ids.numpy().astype(np.int32)
+
+
+def save_shard(path, ids, sequences, extra=None):
+    """Variable-length token sequences as one flat int32 array plus offsets."""
+    lengths = np.array([len(s) for s in sequences], dtype=np.int64)
+    offsets = np.concatenate([[0], np.cumsum(lengths)])
+    np.savez(path, ids=np.array(ids), tokens=np.concatenate(sequences), offsets=offsets, **(extra or {}))
+
+
+def load_shards(paths):
+    """{image_id: int32 token array} from shards."""
+    out = {}
+    for path in paths:
+        shard = np.load(path)
+        tokens, offsets = shard["tokens"], shard["offsets"]
+        for i, image_id in enumerate(shard["ids"].tolist()):
+            out[image_id] = tokens[offsets[i] : offsets[i + 1]]
+    return out
+
+
 """LoRA finetune of Apertus v1.5 8B with one-pass classification heads (no text generation).
 
 One forward pass per image reads [task prompt, image, product context]. The final-layer hidden state of the last
@@ -295,6 +386,7 @@ from torch import nn
 
 
 
+
 SEED = 3407
 EPOCHS = float(os.environ.get("EPOCHS", "2"))
 LIMIT = int(os.environ.get("LIMIT", "0"))
@@ -306,6 +398,11 @@ LR_HEAD = float(os.environ.get("LR_HEAD", "1e-3"))
 LORA_R = int(os.environ.get("LORA_R", "16"))
 RARE_TARGET, MAX_REPEATS = 200, 3
 OUT_DIR = Path(os.environ.get("OUT_DIR", "/data/run"))
+TOKENS_DIR = os.environ.get("TOKENS_DIR", "")
+GRAD_CKPT = os.environ.get("GRAD_CKPT", "1") == "1"
+FROZEN_FEATS = os.environ.get("FROZEN_FEATS", "0") == "1"
+PRED_BATCH = int(os.environ.get("PRED_BATCH", "16"))
+TOKENS = {}
 
 
 def context(row):
@@ -350,7 +447,7 @@ def training_examples(rows):
         rarest = min((counts[k] for k in human), default=RARE_TARGET)
         repeat = min(MAX_REPEATS, max(1, math.ceil(RARE_TARGET / rarest)))
         examples += [(row, False)] * repeat
-        if mirrorable(row):
+        if mirrorable(row) and (not TOKENS or row["image_id"] + "_m" in TOKENS):
             examples.append((row, True))
     return examples
 
@@ -383,8 +480,23 @@ class Classifier(nn.Module):
         return [head(pooled.to(head.weight.device)) for head in self.heads]
 
 
+def token_batch(device, batch, pad_id):
+    """Right-padded batch from cached token ids (image codes already in place): no image work at all."""
+    seqs = [TOKENS[row["image_id"] + ("_m" if mirrored else "")] for row, mirrored in batch]
+    width = max(len(s) for s in seqs)
+    ids = torch.full((len(seqs), width), pad_id, dtype=torch.long)
+    mask = torch.zeros((len(seqs), width), dtype=torch.long)
+    for i, s in enumerate(seqs):
+        ids[i, : len(s)] = torch.from_numpy(s.astype(np.int64))
+        mask[i, : len(s)] = 1
+    return {"input_ids": ids.to(device), "attention_mask": mask.to(device)}
+
+
 def batch_inputs(processor, device, batch, image_dir="/tmp/train_imgs"):
     """Tokenised, right-padded batch of chats for (row, mirrored) pairs."""
+    if TOKENS:
+        pad_id = processor.tokenizer.pad_token_id if processor.tokenizer.pad_token_id is not None else 0
+        return token_batch(device, batch, pad_id)
     os.makedirs(image_dir, exist_ok=True)
     conversations = []
     for i, (row, mirrored) in enumerate(batch):
@@ -401,23 +513,76 @@ def batch_inputs(processor, device, batch, image_dir="/tmp/train_imgs"):
     return inputs.to(device)
 
 
+def seq_len(row, mirrored=False):
+    key = row["image_id"] + ("_m" if mirrored else "")
+    return len(TOKENS[key]) if key in TOKENS else 0
+
+
+def length_batches(examples, batch_size, shuffle=True):
+    """Batches of similar length (little padding); batch order shuffled for training."""
+    if shuffle:
+        random.shuffle(examples)
+    batches = []
+    chunk = batch_size * 64
+    for start in range(0, len(examples), chunk):
+        group = sorted(examples[start : start + chunk], key=lambda e: seq_len(*e))
+        batches += [group[i : i + batch_size] for i in range(0, len(group), batch_size)]
+    if shuffle:
+        random.shuffle(batches)
+    return batches
+
+
 @torch.no_grad()
-def predict(classifier, processor, device, rows, batch_size=8):
-    """Class probabilities per dimension for rows (unmirrored)."""
+def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
+    """Class probabilities per dimension for rows (unmirrored), batched by length, returned in row order."""
     classifier.eval()
     records = rows.to_dict("records")
-    probs = {d: [] for d in DIMENSIONS}
+    order = sorted(range(len(records)), key=lambda i: seq_len(records[i]))
+    probs = {d: np.zeros((len(records), len(CLASSES[d])), np.float32) for d in DIMENSIONS}
+    torch.cuda.synchronize()
     started = time.time()
-    for start in range(0, len(records), batch_size):
-        batch = [(row, False) for row in records[start : start + batch_size]]
+    for start in range(0, len(order), batch_size):
+        index = order[start : start + batch_size]
+        batch = [(records[i], False) for i in index]
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"))
         for d, l in zip(DIMENSIONS, logits):
-            probs[d].append(F.softmax(l.float(), -1).cpu().numpy())
+            probs[d][index] = F.softmax(l.float(), -1).cpu().numpy()
+    torch.cuda.synchronize()
     seconds = time.time() - started
-    print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s", flush=True)
+    print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s (language model only; image tokens cached)", flush=True)
     classifier.train()
-    return {d: np.concatenate(v) for d, v in probs.items()}, len(records) / max(seconds, 1e-9)
+    return probs, len(records) / max(seconds, 1e-9)
+
+
+@torch.no_grad()
+def extract_frozen(model, processor, device, rows_by_part, out_dir, batch_size=PRED_BATCH):
+    """Frozen Apertus features for the free head experiments: last-token states at 4 depths + sequence mean."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model.eval()
+    for part, (rows, mirrored) in rows_by_part.items():
+        records = rows.to_dict("records")
+        order = sorted(range(len(records)), key=lambda i: seq_len(records[i], mirrored))
+        feats = None
+        started = time.time()
+        for start in range(0, len(order), batch_size):
+            index = order[start : start + batch_size]
+            inputs = batch_inputs(processor, device, [(records[i], mirrored) for i in index])
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                states = model(**inputs, output_hidden_states=True, use_cache=False).hidden_states
+            n = len(states) - 1
+            last = inputs["attention_mask"].sum(1) - 1
+            rows_i = torch.arange(len(index), device=last.device)
+            mask = inputs["attention_mask"].unsqueeze(-1).float()
+            parts = [states[k][rows_i, last].float() for k in (n // 2, 3 * n // 4, n - 4, n)]
+            parts.append((states[n // 2].float() * mask).sum(1) / mask.sum(1))
+            x = torch.cat(parts, dim=1).cpu().numpy().astype(np.float16)
+            if feats is None:
+                feats = np.zeros((len(records), x.shape[1]), np.float16)
+            feats[index] = x
+        ids = [r["image_id"] + ("_m" if mirrored else "") for r in records]
+        np.savez(out_dir / f"{part}_00000.npz", ids=np.array(ids), x=feats)
+        print(f"frozen features {part}: {len(records)} images in {time.time() - started:.0f}s", flush=True)
 
 
 def answers_from(rows, probs):
@@ -435,20 +600,32 @@ def main(model_dir):
     torch.manual_seed(SEED)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     train_rows, holdout_rows = frozen_split()
+    if TOKENS_DIR:
+        TOKENS.update(load_shards(sorted(Path(TOKENS_DIR).glob("*.npz"))))
+        keep = lambda rows: rows[rows["image_id"].isin(TOKENS)].reset_index(drop=True)
+        print(f"cached token sequences: {len(TOKENS)}; train {len(train_rows)} -> {len(keep(train_rows))}, holdout {len(holdout_rows)} -> {len(keep(holdout_rows))}")
+        train_rows, holdout_rows = keep(train_rows), keep(holdout_rows)
     if LIMIT:
         train_rows, holdout_rows = train_rows.iloc[:LIMIT], holdout_rows.iloc[: max(16, LIMIT // 4)]
     model_class = getattr(transformers, "AutoModelForMultimodalLM", None) or transformers.AutoModelForImageTextToText
     processor = transformers.AutoProcessor.from_pretrained(model_dir)
     model = model_class.from_pretrained(model_dir, dtype=torch.bfloat16, device_map={"": 0})
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.enable_input_require_grads()
+    device = torch.device("cuda:0")
+    if FROZEN_FEATS:
+        dev_rows = read_part(DATA_DIR / "dev.csv")
+        dev_rows = dev_rows[dev_rows["image_id"].isin(TOKENS)].reset_index(drop=True) if TOKENS else dev_rows
+        mirror_rows = train_rows[[mirrorable(r) and (not TOKENS or r["image_id"] + "_m" in TOKENS) for r in train_rows.to_dict("records")]].reset_index(drop=True)
+        extract_frozen(model, processor, device, {"holdout": (holdout_rows, False), "train": (train_rows, False),
+                                                  "trainmirror": (mirror_rows, True), "dev": (dev_rows, False)}, OUT_DIR / "frozen_feats")
+    if GRAD_CKPT:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.enable_input_require_grads()
     lora = LoraConfig(
         r=LORA_R, lora_alpha=LORA_R, lora_dropout=0.0, bias="none",
         target_modules=r".*language_model.*\.(q_proj|k_proj|v_proj|o_proj|up_proj|down_proj)",
     )
     model = get_peft_model(model, lora)
     model.print_trainable_parameters()
-    device = torch.device("cuda:0")
     classifier = Classifier(model, processor)
 
     examples = training_examples(train_rows)
@@ -465,9 +642,7 @@ def main(model_dir):
     step, started, running = 0, time.time(), []
     classifier.train()
     while step < total_steps:
-        random.shuffle(examples)
-        for start in range(0, len(examples), BATCH):
-            batch = examples[start : start + BATCH]
+        for batch_index, batch in enumerate(length_batches(examples, BATCH)):
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 logits = classifier(batch_inputs(processor, device, batch))
@@ -475,7 +650,7 @@ def main(model_dir):
             loss = torch.stack(losses).mean() / ACCUM
             loss.backward()
             running.append(loss.item() * ACCUM)
-            if (start // BATCH + 1) % ACCUM == 0:
+            if (batch_index + 1) % ACCUM == 0:
                 torch.nn.utils.clip_grad_norm_(lora_params, 1.0)
                 optimizer.step()
                 scheduler.step()
@@ -498,6 +673,8 @@ def main(model_dir):
         if not csv.exists():
             continue
         rows = read_part(csv)
+        if TOKENS:
+            rows = rows[rows["image_id"].isin(TOKENS)].reset_index(drop=True)
         if LIMIT:
             rows = rows.iloc[:LIMIT]
         probs, speed = predict(classifier, processor, device, rows)
@@ -511,6 +688,16 @@ from huggingface_hub import HfApi, snapshot_download
 
 RUN_REPO = os.environ.get("RUN_REPO", "mi11ion/aperture-lora-runs")
 RUN_NAME = os.environ.get("RUN_NAME", time.strftime("run-%H%M"))
+if os.environ.get("TOKENS_KERNEL"):
+    tokens_dir = Path("/data/tokens_out")
+    from kaggle.api.kaggle_api_extended import KaggleApi
+
+    kaggle_api = KaggleApi()
+    kaggle_api.authenticate()
+    kaggle_api.kernels_output(os.environ["TOKENS_KERNEL"], path=str(tokens_dir))
+    found = sorted(tokens_dir.rglob("*.npz"))
+    print(f"{len(found)} token shards from {os.environ['TOKENS_KERNEL']}")
+    TOKENS_DIR = str(found[0].parent)
 model_dir = snapshot_download(MODEL_REPO, revision=MODEL_REVISION, local_dir="/data/apertus8b")
 main(model_dir)
 api = HfApi()
