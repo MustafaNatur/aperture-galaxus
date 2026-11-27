@@ -1934,8 +1934,11 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         # Per-dimension member weights (weights.py, fitted on out-of-fold predictions) or a plain average.
         if os.environ.get("ENSEMBLE_WEIGHTS"):
             table = json.load(open(os.environ["ENSEMBLE_WEIGHTS"]))["weights"]
-            member = os.environ["ENSEMBLE_NAMES"].split(",")[k]
-            weight = {d: float(table[d][member]) for d in DIMENSIONS}
+            names = os.environ["ENSEMBLE_NAMES"].split(",")
+            assert len(names) == len(runs), f"ENSEMBLE_NAMES has {len(names)} names for {len(runs)} runs"
+            member = names[k]
+            # A member family with several runs (e.g. 3 fold models) shares its weight, so probabilities sum to 1.
+            weight = {d: float(table[d][member]) / names.count(member) for d in DIMENSIONS}
         else:
             weight = {d: 1.0 / len(runs) for d in DIMENSIONS}
         if probs is None:
