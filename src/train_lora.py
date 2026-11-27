@@ -127,7 +127,9 @@ def extra_ids(tokenizer, image_id, mirrored):
         return np.zeros(0, dtype=np.int64)
     if image_id not in OCR_TEXT and OCR_LIVE["on"]:
         deadline = time.time() + 900
-        while image_id not in OCR_TEXT and time.time() < deadline:
+        if OCR_LIVE.get("dead"):
+            raise RuntimeError("OCR workers died; no text for " + image_id)
+        while image_id not in OCR_TEXT and time.time() < deadline and not OCR_LIVE.get("dead"):
             time.sleep(0.005)
     if image_id not in OCR_TEXT:
         raise KeyError(f"no OCR result for {image_id}")

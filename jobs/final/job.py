@@ -544,7 +544,9 @@ def extra_ids(tokenizer, image_id, mirrored):
         return np.zeros(0, dtype=np.int64)
     if image_id not in OCR_TEXT and OCR_LIVE["on"]:
         deadline = time.time() + 900
-        while image_id not in OCR_TEXT and time.time() < deadline:
+        if OCR_LIVE.get("dead"):
+            raise RuntimeError("OCR workers died; no text for " + image_id)
+        while image_id not in OCR_TEXT and time.time() < deadline and not OCR_LIVE.get("dead"):
             time.sleep(0.005)
     if image_id not in OCR_TEXT:
         raise KeyError(f"no OCR result for {image_id}")
@@ -1490,6 +1492,10 @@ def start_ocr_processes(items, workers, work_dir="/tmp/ocr_workers"):
     import sys
 
     os.makedirs(work_dir, exist_ok=True)
+    # Download the EasyOCR models once here: parallel workers would race on the same temp file (seen on the L40S).
+    import easyocr
+
+    easyocr.Reader(["en", "de", "fr", "it", "nl"], gpu=False, verbose=False)
     script = os.path.join(work_dir, "ocr_worker.py")
     open(script, "w").write(OCR_WORKER)
     processes, files = [], []
@@ -1523,6 +1529,9 @@ def collect_ocr(processes, files, sink, to_text):
                 sink[image_id] = to_text(items)
                 got = True
         if not alive and not got:
+            failed = [p.returncode for p in processes if p.returncode]
+            if failed:
+                print(f"OCR workers exited with errors {failed}", flush=True)
             break
         if not got:
             time.sleep(0.02)
@@ -1639,7 +1648,14 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         OCR_LIVE["on"] = True
         # Separate processes (EasyOCR's per-box decoding holds the GIL, so threads barely helped: 4.2 -> 4.8 img/s).
         processes, files = start_ocr_processes([(r["image_id"], r["image_file"]) for r in order], workers)
-        collector = threading.Thread(target=collect_ocr, args=(processes, files, OCR_TEXT, ocr_text_from_items), daemon=True)
+        def collect():
+            collect_ocr(processes, files, OCR_TEXT, ocr_text_from_items)
+            missing = [r["image_id"] for r in order if r["image_id"] not in OCR_TEXT]
+            if missing:  # a crashed worker must fail the run loudly, not leave the model waiting 15 minutes per image
+                print(f"OCR missing for {len(missing)} images", flush=True)
+                OCR_LIVE["dead"] = True
+
+        collector = threading.Thread(target=collect, daemon=True)
         collector.start()
         ocr_thread = [collector]
     infer_tta = os.environ.get("INFER_TTA", "1") != "0"

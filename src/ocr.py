@@ -93,6 +93,10 @@ def start_ocr_processes(items, workers, work_dir="/tmp/ocr_workers"):
     import sys
 
     os.makedirs(work_dir, exist_ok=True)
+    # Download the EasyOCR models once here: parallel workers would race on the same temp file (seen on the L40S).
+    import easyocr
+
+    easyocr.Reader(["en", "de", "fr", "it", "nl"], gpu=False, verbose=False)
     script = os.path.join(work_dir, "ocr_worker.py")
     open(script, "w").write(OCR_WORKER)
     processes, files = [], []
@@ -126,6 +130,9 @@ def collect_ocr(processes, files, sink, to_text):
                 sink[image_id] = to_text(items)
                 got = True
         if not alive and not got:
+            failed = [p.returncode for p in processes if p.returncode]
+            if failed:
+                print(f"OCR workers exited with errors {failed}", flush=True)
             break
         if not got:
             time.sleep(0.02)

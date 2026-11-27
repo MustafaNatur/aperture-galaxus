@@ -109,7 +109,14 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         OCR_LIVE["on"] = True
         # Separate processes (EasyOCR's per-box decoding holds the GIL, so threads barely helped: 4.2 -> 4.8 img/s).
         processes, files = start_ocr_processes([(r["image_id"], r["image_file"]) for r in order], workers)
-        collector = threading.Thread(target=collect_ocr, args=(processes, files, OCR_TEXT, ocr_text_from_items), daemon=True)
+        def collect():
+            collect_ocr(processes, files, OCR_TEXT, ocr_text_from_items)
+            missing = [r["image_id"] for r in order if r["image_id"] not in OCR_TEXT]
+            if missing:  # a crashed worker must fail the run loudly, not leave the model waiting 15 minutes per image
+                print(f"OCR missing for {len(missing)} images", flush=True)
+                OCR_LIVE["dead"] = True
+
+        collector = threading.Thread(target=collect, daemon=True)
         collector.start()
         ocr_thread = [collector]
     infer_tta = os.environ.get("INFER_TTA", "1") != "0"
