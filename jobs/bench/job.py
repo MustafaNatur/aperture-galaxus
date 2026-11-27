@@ -561,6 +561,9 @@ class VisualAdapter(nn.Module):
             image.draft("RGB", (side * 2, side * 2))
             rgb = opaque_rgb_on_white(image)
         rgb.thumbnail((side, side), PILImage.BICUBIC)
+        if min(rgb.size) < 16:
+            # A tiny image (dev has a 3x3 one) is otherwise ambiguous to the processor (3x3x3: channels first or last?).
+            rgb = rgb.resize((max(16, rgb.width), max(16, rgb.height)), PILImage.NEAREST)
         return ImageOps.mirror(rgb) if mirrored else rgb
 
     def images(self, batch):
@@ -573,9 +576,7 @@ class VisualAdapter(nn.Module):
 
     def forward(self, batch):
         device = self.project[0].weight.device
-        # channels_last stated explicitly: a tiny image (dev has a 3x3 one) is otherwise read as channels-first.
-        pixels = self.processor.image_processor(images=self.images(batch), return_tensors="pt",
-                                                input_data_format="channels_last")["pixel_values"]
+        pixels = self.processor.image_processor(images=self.images(batch), return_tensors="pt")["pixel_values"]
         grad = bool(self.trainable) and torch.is_grad_enabled() and self.project.training
         with torch.set_grad_enabled(grad), torch.autocast("cuda", dtype=torch.bfloat16):
             out = self.encoder(pixel_values=pixels.to(device, next(self.encoder.parameters()).dtype))
