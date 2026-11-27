@@ -40,6 +40,14 @@ if os.environ.get("OCR_KERNEL"):
     os.environ["KAGGLE_API_TOKEN"] = default_token
     OCR_DIR = str(ocr_dir)
     print("OCR files:", [p.name for p in ocr_dir.rglob("*.json")], flush=True)
+if os.environ.get("PSEUDO_HF"):
+    # PSEUDO_HF=repo:path/in/repo.npz[@TOKEN_ENV] -> the teacher's soft targets for self-training on dev
+    from huggingface_hub import hf_hub_download
+
+    spec, _, token_env = os.environ["PSEUDO_HF"].partition("@")
+    repo, path_in_repo = spec.split(":", 1)
+    PSEUDO_FILE = hf_hub_download(repo, path_in_repo, token=os.environ.get(token_env) if token_env else None)
+    print("teacher file:", PSEUDO_FILE, flush=True)
 if os.environ.get("TOKENS_HF"):
     tokens_dir = Path(TOKENS_DIR) if TOKENS_DIR else Path("/root/tokens_out")
     for item in os.environ["TOKENS_HF"].split(","):

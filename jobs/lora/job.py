@@ -472,6 +472,12 @@ DINO_INIT = os.environ.get("DINO_INIT", "")
 # (antisymmetric under mirroring by construction) and shifts the left/right perspective logits by it.
 PAIR_MIRROR = os.environ.get("PAIR_MIRROR", "0") == "1"
 PAIR_SINGLE_WEIGHT = float(os.environ.get("PAIR_SINGLE_WEIGHT", "0.3"))
+# Self-training: unlabelled dev images with soft targets from a teacher (npz: ids + one probability array per
+# dimension, e.g. the averaged dev predictions of our best models). Cells where the teacher is unsure are skipped.
+PSEUDO_FILE = os.environ.get("PSEUDO_FILE", "")
+PSEUDO_WEIGHT = float(os.environ.get("PSEUDO_WEIGHT", "0.5"))
+PSEUDO_MIN_CONF = float(os.environ.get("PSEUDO_MIN_CONF", "0.5"))
+PSEUDO = {}
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
@@ -706,8 +712,32 @@ def has_text(row):
     return not (row["text_classification"] == "none" and row["text_language"] == "none")
 
 
+def load_pseudo(path):
+    teacher = np.load(path)
+    for i, image_id in enumerate(teacher["ids"].tolist()):
+        PSEUDO[image_id] = {d: teacher[d][i].astype(np.float32) for d in DIMENSIONS}
+    print(f"teacher soft targets for {len(PSEUDO)} images from {path}", flush=True)
+
+
+def soft_targets(batch, dimension):
+    """(row positions, target matrix) of the teacher-labelled rows of a batch for one dimension, confident cells only."""
+    positions, rows = [], []
+    for i, (row, mirrored) in enumerate(batch):
+        if not row.get("pseudo") or (mirrored and dimension in TEXT_DIMENSIONS):
+            continue
+        target = PSEUDO[row["image_id"]][dimension]
+        if mirrored and dimension == "perspective":
+            target = target[PERSPECTIVE_SWAP]
+        if target.max() >= PSEUDO_MIN_CONF:
+            positions.append(i)
+            rows.append(target)
+    return positions, (np.stack(rows) if rows else None)
+
+
 def targets(row, mirrored=False):
     """Class index per dimension for human labels, -100 elsewhere. A mirrored image with text keeps no text labels."""
+    if row.get("pseudo"):
+        return [-100] * len(DIMENSIONS)
     out = []
     for dimension in DIMENSIONS:
         if mirrored and dimension in TEXT_DIMENSIONS and has_text(row):
@@ -1087,9 +1117,20 @@ def main(model_dir):
                "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
                "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS,
-               "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT},
+               "dino_init": DINO_INIT, "pair_mirror": PAIR_MIRROR, "pair_single_weight": PAIR_SINGLE_WEIGHT,
+               "pseudo_file": PSEUDO_FILE, "pseudo_weight": PSEUDO_WEIGHT, "pseudo_min_conf": PSEUDO_MIN_CONF},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
+    if PSEUDO_FILE:
+        load_pseudo(PSEUDO_FILE)
+        dev = read_part(DATA_DIR / "dev.csv")
+        dev = dev[dev["image_id"].isin(PSEUDO) & (dev["image_id"].isin(TOKENS) if TOKENS else True)]
+        dev_records = [dict(r, pseudo=True) for r in dev.to_dict("records")]
+        examples += [(r, False) for r in dev_records]
+        if MIRROR_ALL and not PAIR_MIRROR:
+            examples += [(r, True) for r in dev_records]
+        print(f"self-training: {len(dev_records)} dev images with teacher soft targets (weight {PSEUDO_WEIGHT}, "
+              f"min confidence {PSEUDO_MIN_CONF})", flush=True)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
     total_steps = max(1, int(steps_per_epoch * EPOCHS))
     print(f"{len(train_rows)} train images -> {len(examples)} examples/epoch, {total_steps} optimizer steps", flush=True)
@@ -1141,7 +1182,7 @@ def main(model_dir):
             if PAIR_MIRROR:
                 # Mirrors only for images with a human perspective label (the only dimension the pairing serves).
                 paired = [i for i, (row, _) in enumerate(batch)
-                          if row["perspective_source"] == "human" and row["perspective"] in CLASSES["perspective"]]
+                          if row.get("perspective_source") == "human" and row.get("perspective") in CLASSES["perspective"]]
                 batch = list(batch) + [(batch[i][0], True) for i in paired]
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             logits = classifier(batch_inputs(processor, device, batch), batch)
@@ -1153,6 +1194,15 @@ def main(model_dir):
                         smoothing = PERSPECTIVE_SMOOTHING if DIMENSIONS[k] == "perspective" else 0.0
                         weight = single_weight if DIMENSIONS[k] == "perspective" else 1.0
                         losses.append(weight * F.cross_entropy(l.float(), y[:, k], ignore_index=-100, label_smoothing=smoothing))
+            if PSEUDO:
+                for k, dimension in enumerate(DIMENSIONS):
+                    positions, target = soft_targets(batch, dimension)
+                    if positions:
+                        index = torch.tensor(positions, device=device)
+                        target = torch.from_numpy(target).to(device)
+                        for variant in ("query", "pooled"):
+                            log_p = F.log_softmax(logits[variant][k].float()[index], -1)
+                            losses.append(PSEUDO_WEIGHT * -(target * log_p).sum(-1).mean())
             if paired:
                 base = len(batch) - len(paired)
                 index = torch.tensor(paired, device=device)
@@ -1258,6 +1308,14 @@ if os.environ.get("OCR_KERNEL"):
     os.environ["KAGGLE_API_TOKEN"] = default_token
     OCR_DIR = str(ocr_dir)
     print("OCR files:", [p.name for p in ocr_dir.rglob("*.json")], flush=True)
+if os.environ.get("PSEUDO_HF"):
+    # PSEUDO_HF=repo:path/in/repo.npz[@TOKEN_ENV] -> the teacher's soft targets for self-training on dev
+    from huggingface_hub import hf_hub_download
+
+    spec, _, token_env = os.environ["PSEUDO_HF"].partition("@")
+    repo, path_in_repo = spec.split(":", 1)
+    PSEUDO_FILE = hf_hub_download(repo, path_in_repo, token=os.environ.get(token_env) if token_env else None)
+    print("teacher file:", PSEUDO_FILE, flush=True)
 if os.environ.get("TOKENS_HF"):
     tokens_dir = Path(TOKENS_DIR) if TOKENS_DIR else Path("/root/tokens_out")
     for item in os.environ["TOKENS_HF"].split(","):
