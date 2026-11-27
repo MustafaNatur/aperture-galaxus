@@ -1495,6 +1495,8 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
     print("image size from run config:", image_size, flush=True)
     out.mkdir(parents=True, exist_ok=True)
     rows = read_part(csv)
+    if int(os.environ.get("PREDICT_LIMIT", "0")):
+        rows = rows.iloc[: int(os.environ["PREDICT_LIMIT"])].reset_index(drop=True)  # speed tests only
     part = Path(csv).stem
     started = time.time()
     processor = transformers.AutoProcessor.from_pretrained(model_dir)
