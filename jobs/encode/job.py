@@ -285,6 +285,7 @@ def load_shards(paths, image_size=None):
     return out
 
 
+import time
 from huggingface_hub import HfApi, snapshot_download
 
 SIZE = int(os.environ.get("ENC_SIZE", "512"))

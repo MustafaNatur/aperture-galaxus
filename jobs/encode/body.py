@@ -1,3 +1,4 @@
+import time
 from huggingface_hub import HfApi, snapshot_download
 
 SIZE = int(os.environ.get("ENC_SIZE", "512"))
