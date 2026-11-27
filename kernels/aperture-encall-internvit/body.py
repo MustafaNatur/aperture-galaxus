@@ -1,3 +1,5 @@
+import subprocess
+subprocess.run('pip install -q einops timm 2>&1 | tail -1', shell=True)
 import json
 import threading
 import time
@@ -21,7 +23,14 @@ models = []
 for g in range(gpus):
     if KIND == "internvit":
         from transformers import AutoModel
-        m = AutoModel.from_pretrained(ENCODER, torch_dtype=torch.float16, trust_remote_code=True)
+        from unittest.mock import patch
+        from transformers.dynamic_module_utils import get_imports
+
+        def imports_without_flash_attn(filename):
+            return [i for i in get_imports(filename) if i != "flash_attn"]
+
+        with patch("transformers.dynamic_module_utils.get_imports", imports_without_flash_attn):
+            m = AutoModel.from_pretrained(ENCODER, torch_dtype=torch.float16, trust_remote_code=True, use_flash_attn=False)
     else:
         from transformers import AutoModel
         m = AutoModel.from_pretrained(ENCODER, dtype=torch.float16)
