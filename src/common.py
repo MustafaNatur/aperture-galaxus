@@ -31,7 +31,8 @@ def find_data_dir():
 
 
 DATA_DIR = find_data_dir()
-WORK_DIR = Path("/kaggle/working") if Path("/kaggle/working").exists() else REPO_DIR / "data"
+WORK_DIR = Path(os.environ["GALAXUS_WORK"]) if os.environ.get("GALAXUS_WORK") else (
+    Path("/kaggle/working") if Path("/kaggle/working").exists() else REPO_DIR / "data")
 RUNS_DIR = WORK_DIR / "runs"
 SPLIT_FILE = WORK_DIR / "holdout_products.txt"
 
@@ -144,9 +145,12 @@ def score_predictions(rows, answers, label):
         values = metrics[dimension]
         lines.append(f"{dimension:20} {values['f1_macro']:9.3f} {values['f1_weighted']:12.3f} {values['support']:6}")
     text = "\n".join(lines)
-    RUNS_DIR.mkdir(exist_ok=True)
-    with (RUNS_DIR / "scores.log").open("a") as log:
-        log.write(text + "\n\n")
+    try:
+        RUNS_DIR.mkdir(parents=True, exist_ok=True)
+        with (RUNS_DIR / "scores.log").open("a") as log:
+            log.write(text + "\n\n")
+    except OSError as error:
+        print("score log not written:", error)
     print(text)
     return metrics
 

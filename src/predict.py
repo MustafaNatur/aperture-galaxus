@@ -55,6 +55,8 @@ def predict_main(model_dir, csv, run, out, image_size=None):
         head.load_state_dict(state["query"][d])
     for d, head in zip(DIMENSIONS, classifier.pooled_heads):
         head.load_state_dict(state["pooled"][d])
+    if classifier.adapter is not None:
+        classifier.adapter.project.load_state_dict(torch.load(run / "visual_projector.pt", map_location="cuda:0"))
     all_probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
     variant = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
     probs = all_probs[variant]

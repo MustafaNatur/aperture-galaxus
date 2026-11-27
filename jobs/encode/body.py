@@ -30,7 +30,7 @@ for row in rows.to_dict("records"):
     seqs.append(encode_row(processor, vision_tokenizer, config, path, context(row)))
     seconds.append(time.time() - t0)
     ids.append(row["image_id"])
-name = f"/data/{part}_{int(start):05d}_{SIZE}.npz"
+name = f"/root/{part}_{int(start):05d}_{SIZE}.npz"
 save_shard(name, ids, seqs, {"image_size": SIZE, "seconds": np.array(seconds)})
 print(f"{len(ids)} images at {SIZE}px, median {np.median(seconds):.3f}s, {len(ids) / sum(seconds):.2f} img/s, total {time.time() - STARTED:.0f}s", flush=True)
 api = HfApi()

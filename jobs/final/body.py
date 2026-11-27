@@ -4,7 +4,7 @@ from huggingface_hub import HfApi, snapshot_download
 RUN_REPO = os.environ.get("RUN_REPO", "mi11ion/aperture-lora-runs")
 RUN_NAME = os.environ["RUN_NAME"]
 PARTS = os.environ.get("PARTS", "dev").split(",")
-OUT = Path("/data/final_out")
+OUT = Path("/root/final_out")
 OUT.mkdir(parents=True, exist_ok=True)
 started_all = time.time()
 

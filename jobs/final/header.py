@@ -34,3 +34,4 @@ if not (DATA / "train.csv").exists():
             z.extractall(DATA)
         archive.unlink()
 os.environ["GALAXUS_DATA"] = str(DATA)
+os.environ.setdefault("GALAXUS_WORK", "/root/work")
