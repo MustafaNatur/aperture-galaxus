@@ -60,10 +60,20 @@ def context(row):
     )
 
 
+TEXT_DIMENSIONS = {"text_classification", "text_language"}
+
+
+def has_text(row):
+    return not (row["text_classification"] == "none" and row["text_language"] == "none")
+
+
 def targets(row, mirrored=False):
-    """Class index per dimension for human labels, -100 elsewhere."""
+    """Class index per dimension for human labels, -100 elsewhere. A mirrored image with text keeps no text labels."""
     out = []
     for dimension in DIMENSIONS:
+        if mirrored and dimension in TEXT_DIMENSIONS and has_text(row):
+            out.append(-100)
+            continue
         value = row[dimension]
         if mirrored and dimension == "perspective":
             value = MIRRORED_PERSPECTIVES[value]
@@ -95,7 +105,11 @@ def training_examples(rows):
         rarest = min((counts[k] for k in human), default=RARE_TARGET)
         repeat = min(MAX_REPEATS, max(1, math.ceil(RARE_TARGET / rarest)))
         examples += [(row, False)] * repeat
-        if mirrorable(row) and (not TOKENS or row["image_id"] + "_m" in TOKENS):
+        left_right = row["perspective_source"] == "human" and row["perspective"] in MIRRORED_PERSPECTIVES
+        if TOKENS:
+            if left_right and row["image_id"] + "_m" in TOKENS:
+                examples.append((row, True))
+        elif mirrorable(row):
             examples.append((row, True))
     return examples
 
@@ -281,7 +295,7 @@ def main(model_dir):
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     train_rows, holdout_rows = frozen_split()
     if TOKENS_DIR:
-        TOKENS.update(load_shards(sorted(Path(TOKENS_DIR).rglob("*.npz"))))
+        TOKENS.update(load_shards(sorted(Path(TOKENS_DIR).rglob("*.npz")), IMAGE_SIZE))
         keep = lambda rows: rows[rows["image_id"].isin(TOKENS)].reset_index(drop=True)
         print(f"cached token sequences: {len(TOKENS)}; train {len(train_rows)} -> {len(keep(train_rows))}, holdout {len(holdout_rows)} -> {len(keep(holdout_rows))}")
         train_rows, holdout_rows = keep(train_rows), keep(holdout_rows)

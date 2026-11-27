@@ -75,11 +75,13 @@ def save_shard(path, ids, sequences, extra=None):
     np.savez(path, ids=np.array(ids), tokens=np.concatenate(sequences), offsets=offsets, **(extra or {}))
 
 
-def load_shards(paths):
-    """{image_id: int32 token array} from shards."""
+def load_shards(paths, image_size=None):
+    """{image_id: int32 token array} from shards; with image_size, only shards encoded at that size."""
     out = {}
     for path in paths:
         shard = np.load(path)
+        if image_size is not None and "image_size" in shard and int(shard["image_size"]) != image_size:
+            continue
         tokens, offsets = shard["tokens"], shard["offsets"]
         for i, image_id in enumerate(shard["ids"].tolist()):
             out[image_id] = tokens[offsets[i] : offsets[i + 1]]
