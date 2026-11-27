@@ -193,27 +193,30 @@ class VisualAdapter(nn.Module):
             self.count += (self.dino_side // 2) ** 2 + 1
 
     @staticmethod
-    def load(item, side=512):
+    def decode(path, side=512):
         from PIL import Image as PILImage
-        from PIL import ImageOps
 
-        row, mirrored = item
-        with PILImage.open(row["image_file"]) as image:
+        with PILImage.open(path) as image:
             image.draft("RGB", (side * 2, side * 2))
             rgb = opaque_rgb_on_white(image)
         rgb.thumbnail((side, side), PILImage.BICUBIC)
         if min(rgb.size) < 16:
             # A tiny image (dev has a 3x3 one) is otherwise ambiguous to the processor (3x3x3: channels first or last?).
             rgb = rgb.resize((max(16, rgb.width), max(16, rgb.height)), PILImage.NEAREST)
-        return ImageOps.mirror(rgb) if mirrored else rgb
+        return rgb
 
     def images(self, batch):
-        """Decode and shrink in parallel CPU threads (serial decoding of full-size originals ran at 1.8 img/s)."""
+        """Decode and shrink in parallel CPU threads (serial decoding of full-size originals ran at 1.8 img/s). Each
+        file is decoded once per batch; a mirrored view is flipped in memory (TTA batches hold both views)."""
+        from PIL import ImageOps
+
         if not hasattr(self, "_pool"):
             from concurrent.futures import ThreadPoolExecutor
 
             self._pool = ThreadPoolExecutor(16)
-        return list(self._pool.map(self.load, batch))
+        paths = list(dict.fromkeys(row["image_file"] for row, _ in batch))
+        decoded = dict(zip(paths, self._pool.map(self.decode, paths)))
+        return [ImageOps.mirror(decoded[row["image_file"]]) if mirrored else decoded[row["image_file"]] for row, mirrored in batch]
 
     def forward(self, batch):
         device = self.project[0].weight.device
@@ -579,14 +582,16 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
     started = time.time()
     for start in range(0, len(order), batch_size):
         index = order[start : start + batch_size]
-        for mirrored in ((False, True) if tta else (False,)):
-            batch = [(records[i], mirrored) for i in index]
-            logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"), batch)
+        views = (False, True) if tta else (False,)
+        batch = [(records[i], mirrored) for mirrored in views for i in index]  # both views in one forward pass
+        logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"), batch)
+        for v, mirrored in enumerate(views):
+            part = slice(v * len(index), (v + 1) * len(index))
             for variant in ("query", "pooled"):
                 for d, l in zip(DIMENSIONS, logits[variant]):
-                    probs[variant + ("_flip" if mirrored else "")][d][index] = F.softmax(l.float(), -1).cpu().numpy()
-                raw[(variant, mirrored)][index] = logits[variant][DIMENSIONS.index("perspective")].float().cpu().numpy()
-            direction[mirrored][index] = logits["direction"].float().cpu().numpy()
+                    probs[variant + ("_flip" if mirrored else "")][d][index] = F.softmax(l[part].float(), -1).cpu().numpy()
+                raw[(variant, mirrored)][index] = logits[variant][DIMENSIONS.index("perspective")][part].float().cpu().numpy()
+            direction[mirrored][index] = logits["direction"][part].float().cpu().numpy()
     torch.cuda.synchronize()
     seconds = time.time() - started
     print(f"predicted {len(records)} images in {seconds:.0f}s = {len(records) / max(seconds, 1e-9):.2f} img/s ({'cached image tokens, language model only' if TOKENS else 'raw images, includes image encoding'})", flush=True)

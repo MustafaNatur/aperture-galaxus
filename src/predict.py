@@ -107,7 +107,9 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
             classifier.direction.load_state_dict(state["direction"])
         if classifier.adapter is not None:
             load_adapter_state(classifier.adapter, torch.load(r / "visual_projector.pt", map_location="cuda:0"))
+        model.merge_adapter()  # LoRA folded into the base weights for inference (no per-layer adapter overhead)
         all_probs, rate = predict(classifier, processor, torch.device("cuda:0"), rows)
+        model.unmerge_adapter()  # restore the base weights before the next ensemble member's adapter
         rates.append(rate)
         variant = json.load(open(r / "holdout_score.json"))["best_heads"] if (r / "holdout_score.json").exists() else "query"
         if variant not in all_probs:
