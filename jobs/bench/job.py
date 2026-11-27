@@ -455,6 +455,9 @@ SIGLIP_MODEL = os.environ.get("SIGLIP_MODEL", "google/siglip2-so400m-patch16-512
 SIGLIP_GRID = int(os.environ.get("SIGLIP_GRID", "6"))
 SIGLIP_DENSE = os.environ.get("SIGLIP_DENSE", "0") == "1"
 NO_VQ = os.environ.get("NO_VQ", "0") == "1"
+SIGLIP_TRAIN_BLOCKS = int(os.environ.get("SIGLIP_TRAIN_BLOCKS", "0"))
+LR_SIGLIP = float(os.environ.get("LR_SIGLIP", "2e-5"))
+MIRROR_ALL = os.environ.get("MIRROR_ALL", "0") == "1"
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
@@ -465,12 +468,13 @@ EXTRA_IDS = {}
 
 def configure(config):
     """Restore the input layout a run was trained with (OCR line, SigLIP soft tokens), before building the Classifier."""
-    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ
+    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS
     SIGLIP = bool(config.get("siglip"))
     SIGLIP_MODEL = config.get("siglip_model") or SIGLIP_MODEL
     SIGLIP_GRID = int(config.get("siglip_grid") or SIGLIP_GRID)
     SIGLIP_DENSE = bool(config.get("siglip_dense"))
     NO_VQ = bool(config.get("no_vq"))
+    SIGLIP_TRAIN_BLOCKS = int(config.get("siglip_train_blocks") or 0)
 
 
 def ocr_text_from_items(items, min_conf=0.3, max_chars=200):
@@ -512,9 +516,23 @@ class VisualAdapter(nn.Module):
         from transformers import AutoModel, AutoProcessor
 
         self.processor = AutoProcessor.from_pretrained(SIGLIP_MODEL)
-        self.encoder = AutoModel.from_pretrained(SIGLIP_MODEL, dtype=torch.bfloat16).vision_model.to(device).eval()
+        # Trainable blocks are kept in fp32 (bf16 weights would round away updates at LR 2e-5) and run under bf16
+        # autocast; a fully frozen encoder is simply bf16.
+        dtype = torch.float32 if SIGLIP_TRAIN_BLOCKS else torch.bfloat16
+        self.encoder = AutoModel.from_pretrained(SIGLIP_MODEL, dtype=dtype).vision_model.to(device).eval()
         for parameter in self.encoder.parameters():
             parameter.requires_grad_(False)
+        self.trainable = []
+        if SIGLIP_TRAIN_BLOCKS:
+            # The last blocks plus the post-norm and the attention-pooling head learn what contrastive pretraining
+            # ignores, above all which way the product points (left/right is mirror-chirality, absent from captions).
+            modules = list(self.encoder.encoder.layers[-SIGLIP_TRAIN_BLOCKS:]) + [self.encoder.post_layernorm]
+            if getattr(self.encoder, "head", None) is not None:
+                modules.append(self.encoder.head)
+            for module in modules:
+                for parameter in module.parameters():
+                    parameter.requires_grad_(True)
+            self.trainable = [n for n, q in self.encoder.named_parameters() if q.requires_grad]
         hidden = self.encoder.config.hidden_size
         if SIGLIP_DENSE:
             # 32x32 patch grid -> 2x2 pixel-unshuffle -> 16x16 tokens of 4*hidden (InternVL/Idefics3 style): keeps
@@ -549,8 +567,10 @@ class VisualAdapter(nn.Module):
     def forward(self, batch):
         device = self.project[0].weight.device
         pixels = self.processor.image_processor(images=self.images(batch), return_tensors="pt")["pixel_values"]
-        with torch.no_grad():
-            out = self.encoder(pixel_values=pixels.to(device, torch.bfloat16))
+        grad = bool(self.trainable) and torch.is_grad_enabled() and self.project.training
+        with torch.set_grad_enabled(grad), torch.autocast("cuda", dtype=torch.bfloat16):
+            out = self.encoder(pixel_values=pixels.to(device, next(self.encoder.parameters()).dtype))
+        with torch.set_grad_enabled(grad):
             patches = out.last_hidden_state
             side = int(patches.shape[1] ** 0.5)
             grid = patches.transpose(1, 2).reshape(patches.shape[0], -1, side, side).float()
@@ -614,7 +634,7 @@ def targets(row, mirrored=False):
             continue
         value = row[dimension]
         if mirrored and dimension == "perspective":
-            value = MIRRORED_PERSPECTIVES[value]
+            value = MIRRORED_PERSPECTIVES.get(value, value)
         human = row[f"{dimension}_source"] == "human" and value in CLASSES[dimension]
         out.append(CLASSES[dimension].index(value) if human else -100)
     return out
@@ -645,7 +665,11 @@ def training_examples(rows):
         examples += [(row, False)] * repeat
         left_right = row["perspective_source"] == "human" and row["perspective"] in MIRRORED_PERSPECTIVES
         if NO_VQ:
-            if left_right:
+            # Mirrored copies need no extra tokens here (SigLIP mirrors the image). MIRROR_ALL also mirrors images
+            # whose perspective maps to itself (front_head_on, top_down, ...): every human perspective label then
+            # comes with its mirror image, which teaches left vs right directly.
+            perspective_human = row["perspective_source"] == "human" and row["perspective"] in CLASSES["perspective"]
+            if left_right or (MIRROR_ALL and perspective_human):
                 examples.append((row, True))
         elif TOKENS:
             if left_right and row["image_id"] + "_m" in TOKENS:
@@ -653,6 +677,25 @@ def training_examples(rows):
         elif mirrorable(row):
             examples.append((row, True))
     return examples
+
+
+def adapter_state(adapter):
+    """Projector, gain and any fine-tuned SigLIP blocks: everything inference needs beyond the base encoder."""
+    state = {"project": adapter.project.state_dict(), "gain": adapter.gain.detach().cpu()}
+    if adapter.trainable:
+        named = dict(adapter.encoder.named_parameters())
+        state["encoder"] = {n: named[n].detach().cpu() for n in adapter.trainable}
+    return state
+
+
+def load_adapter_state(adapter, state):
+    adapter.project.load_state_dict(state["project"])
+    adapter.gain.data.copy_(state["gain"])
+    if state.get("encoder"):
+        named = dict(adapter.encoder.named_parameters())
+        with torch.no_grad():
+            for n, value in state["encoder"].items():
+                named[n].copy_(value.to(named[n].device, named[n].dtype))
 
 
 def backbone(model):
@@ -922,7 +965,8 @@ def main(model_dir):
                "batch": BATCH, "accum": ACCUM, "perspective_smoothing": PERSPECTIVE_SMOOTHING, "prompt": PROMPT,
                "queries": QUERIES, "model": MODEL_REPO, "revision": MODEL_REVISION,
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
-               "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ},
+               "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
+               "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
@@ -933,6 +977,11 @@ def main(model_dir):
     adapter_params = (list(classifier.adapter.project.parameters()) + [classifier.adapter.gain]) if classifier.adapter is not None else []
     if adapter_params:
         groups.append({"params": adapter_params, "lr": LR_ADAPTER})
+    siglip_params = [q for q in classifier.adapter.encoder.parameters() if q.requires_grad] if classifier.adapter is not None else []
+    if siglip_params:
+        groups.append({"params": siglip_params, "lr": LR_SIGLIP})
+        adapter_params = adapter_params + siglip_params
+        print(f"fine-tuning the last {SIGLIP_TRAIN_BLOCKS} SigLIP blocks: {sum(q.numel() for q in siglip_params) / 1e6:.0f}M params at lr {LR_SIGLIP}", flush=True)
     optimizer = torch.optim.AdamW(groups, weight_decay=0.01)
     scheduler = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda s: min(1.0, (s + 1) / max(1, int(0.05 * total_steps))) * 0.5 * (1 + math.cos(math.pi * min(1.0, s / total_steps)))
@@ -946,7 +995,7 @@ def main(model_dir):
             torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
                         "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, checkpoint / "heads.pt")
             if classifier.adapter is not None:
-                torch.save({"project": classifier.adapter.project.state_dict(), "gain": classifier.adapter.gain.detach().cpu()}, checkpoint / "visual_projector.pt")
+                torch.save(adapter_state(classifier.adapter), checkpoint / "visual_projector.pt")
             json.dump(json.load(open(OUT_DIR / "run_config.json")), open(checkpoint / "run_config.json", "w"), indent=1)
             print(f"checkpoint saved: {checkpoint}", flush=True)
             for callback in ON_CHECKPOINT:
@@ -989,7 +1038,7 @@ def main(model_dir):
 
     model.save_pretrained(OUT_DIR / "adapter")
     if classifier.adapter is not None:
-        torch.save({"project": classifier.adapter.project.state_dict(), "gain": classifier.adapter.gain.detach().cpu()}, OUT_DIR / "visual_projector.pt")
+        torch.save(adapter_state(classifier.adapter), OUT_DIR / "visual_projector.pt")
     torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
                 "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, OUT_DIR / "heads.pt")
     probs, speed = predict(classifier, processor, device, holdout_rows)

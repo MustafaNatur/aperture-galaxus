@@ -19,7 +19,7 @@ import torch
 from common import CLASSES, DIMENSIONS, prepared_jpeg, read_part
 from imagetokens import conversation, encode_row, load_vision_tokenizer
 from postprocess import finalize
-from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_text_from_items, predict, set_image_span
+from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_text_from_items, predict, set_image_span, load_adapter_state
 from ocr import make_readers, ocr_rows
 
 
@@ -80,9 +80,7 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     for d, head in zip(DIMENSIONS, classifier.pooled_heads):
         head.load_state_dict(state["pooled"][d])
     if classifier.adapter is not None:
-        saved = torch.load(run / "visual_projector.pt", map_location="cuda:0")
-        classifier.adapter.project.load_state_dict(saved["project"])
-        classifier.adapter.gain.data.copy_(saved["gain"])
+        load_adapter_state(classifier.adapter, torch.load(run / "visual_projector.pt", map_location="cuda:0"))
     all_probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
     variant = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
     probs = all_probs[variant]
