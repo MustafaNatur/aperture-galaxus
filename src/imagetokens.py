@@ -80,7 +80,7 @@ def load_shards(paths, image_size=None):
     out = {}
     for path in paths:
         shard = np.load(path)
-        if image_size is not None and "image_size" in shard and int(shard["image_size"]) != image_size:
+        if image_size is not None and ("image_size" not in shard or int(shard["image_size"]) != image_size):
             continue
         tokens, offsets = shard["tokens"], shard["offsets"]
         for i, image_id in enumerate(shard["ids"].tolist()):

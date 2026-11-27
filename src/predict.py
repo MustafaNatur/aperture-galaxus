@@ -19,7 +19,8 @@ import torch
 from common import CLASSES, DIMENSIONS, prepared_jpeg, read_part
 from imagetokens import encode_row, load_vision_tokenizer
 from postprocess import finalize
-from train_lora import TOKENS, Classifier, context, predict
+from train_lora import OCR_TEXT, TOKENS, Classifier, configure, context, ocr_text_from_items, predict
+from ocr import make_readers, ocr_rows
 
 
 def predict_main(model_dir, csv, run, out, image_size=None):
@@ -27,8 +28,10 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     from peft import PeftModel
 
     run, out = Path(run), Path(out)
+    run_config = json.load(open(run / "run_config.json")) if (run / "run_config.json").exists() else {}
+    configure(run_config)
     if image_size is None:
-        image_size = json.load(open(run / "run_config.json"))["image_size"] if (run / "run_config.json").exists() else 384
+        image_size = run_config.get("image_size", 384)
     print("image size from run config:", image_size, flush=True)
     out.mkdir(parents=True, exist_ok=True)
     rows = read_part(csv)
@@ -42,6 +45,13 @@ def predict_main(model_dir, csv, run, out, image_size=None):
         open(path, "wb").write(prepared_jpeg(row["image_file"], image_size=image_size))
         TOKENS[row["image_id"]] = encode_row(processor, vision_tokenizer, config, path, context(row))
     encode_seconds = time.time() - t0
+    ocr_seconds = 0.0
+    if run_config.get("ocr"):
+        t1 = time.time()
+        found = ocr_rows(list(zip(rows["image_id"], rows["image_file"])), make_readers())
+        OCR_TEXT.update({image_id: ocr_text_from_items(items) for image_id, items in found.items()})
+        ocr_seconds = time.time() - t1
+        print(f"OCR on {len(found)} images in {ocr_seconds:.0f}s", flush=True)
     del vision_tokenizer
     torch.cuda.empty_cache()
 
@@ -56,7 +66,9 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     for d, head in zip(DIMENSIONS, classifier.pooled_heads):
         head.load_state_dict(state["pooled"][d])
     if classifier.adapter is not None:
-        classifier.adapter.project.load_state_dict(torch.load(run / "visual_projector.pt", map_location="cuda:0"))
+        saved = torch.load(run / "visual_projector.pt", map_location="cuda:0")
+        classifier.adapter.project.load_state_dict(saved["project"])
+        classifier.adapter.gain.data.copy_(saved["gain"])
     all_probs, forward_rate = predict(classifier, processor, torch.device("cuda:0"), rows)
     variant = json.load(open(run / "holdout_score.json"))["best_heads"] if (run / "holdout_score.json").exists() else "query"
     probs = all_probs[variant]
@@ -73,6 +85,7 @@ def predict_main(model_dir, csv, run, out, image_size=None):
     print(json.dumps({
         "images": len(rows),
         "encode_img_per_s": round(len(rows) / encode_seconds, 2),
+        "ocr_img_per_s": round(len(rows) / ocr_seconds, 2) if ocr_seconds else None,
         "forward_img_per_s": round(forward_rate, 2),
         "end_to_end_seconds_including_model_load": round(total),
     }))

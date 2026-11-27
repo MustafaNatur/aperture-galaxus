@@ -369,7 +369,7 @@ def load_shards(paths, image_size=None):
     out = {}
     for path in paths:
         shard = np.load(path)
-        if image_size is not None and "image_size" in shard and int(shard["image_size"]) != image_size:
+        if image_size is not None and ("image_size" not in shard or int(shard["image_size"]) != image_size):
             continue
         tokens, offsets = shard["tokens"], shard["offsets"]
         for i, image_id in enumerate(shard["ids"].tolist()):
@@ -428,22 +428,35 @@ OCR_TEXT = {}
 EXTRA_IDS = {}
 
 
+def configure(config):
+    """Restore the input layout a run was trained with (OCR line, SigLIP soft tokens), before building the Classifier."""
+    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID
+    SIGLIP = bool(config.get("siglip"))
+    SIGLIP_MODEL = config.get("siglip_model") or SIGLIP_MODEL
+    SIGLIP_GRID = int(config.get("siglip_grid") or SIGLIP_GRID)
+
+
+def ocr_text_from_items(items, min_conf=0.3, max_chars=200):
+    return " ".join(i["t"] for i in items if i.get("c", 0) >= min_conf)[:max_chars]
+
+
 def load_ocr(ocr_dir, min_conf=0.3, max_chars=200):
     """OCR text per image (an open-weights helper reads the visible text; Apertus decides)."""
     for path in Path(ocr_dir).rglob("*.json"):
         for image_id, items in json.load(open(path)).items():
             if isinstance(items, list):
-                text = " ".join(i["t"] for i in items if i.get("c", 0) >= min_conf)
-                OCR_TEXT[image_id] = text[:max_chars]
+                OCR_TEXT[image_id] = ocr_text_from_items(items, min_conf, max_chars)
     print(f"OCR text for {len(OCR_TEXT)} images ({sum(bool(t) for t in OCR_TEXT.values())} with text)", flush=True)
 
 
 def extra_ids(tokenizer, image_id, mirrored):
-    """Tokens of the OCR line for an image (none for mirrored copies: their text is garbled)."""
-    if not OCR_TEXT or mirrored:
+    """Tokens of the OCR line for an image. Mirrored copies get their original's line, so the layout is identical."""
+    if not OCR_TEXT:
         return np.zeros(0, dtype=np.int64)
+    if image_id not in OCR_TEXT:
+        raise KeyError(f"no OCR result for {image_id}")
     if image_id not in EXTRA_IDS:
-        text = OCR_TEXT.get(image_id, "")
+        text = OCR_TEXT[image_id]
         EXTRA_IDS[image_id] = np.array(tokenizer("\nvisible text: " + (text or "none"), add_special_tokens=False)["input_ids"], dtype=np.int64)
     return EXTRA_IDS[image_id]
 
@@ -452,7 +465,7 @@ class VisualAdapter(nn.Module):
     """Frozen open-weights image encoder (SigLIP2) + trained projector into Apertus's embedding space.
     It only supplies extra input tokens; Apertus's own layers and heads make the classification."""
 
-    def __init__(self, width, device):
+    def __init__(self, width, device, embedding_rms=0.02):
         super().__init__()
         from transformers import AutoModel, AutoProcessor
 
@@ -461,7 +474,9 @@ class VisualAdapter(nn.Module):
         for parameter in self.encoder.parameters():
             parameter.requires_grad_(False)
         hidden = self.encoder.config.hidden_size
-        self.project = nn.Sequential(nn.Linear(hidden, width), nn.GELU(), nn.Linear(width, width)).to(device)
+        self.project = nn.Sequential(nn.Linear(hidden, width), nn.GELU(), nn.Linear(width, width),
+                                     nn.LayerNorm(width, elementwise_affine=False)).to(device)
+        self.gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
         self.count = SIGLIP_GRID * SIGLIP_GRID + 1
 
     def images(self, batch):
@@ -485,7 +500,7 @@ class VisualAdapter(nn.Module):
             grid = patches.transpose(1, 2).reshape(patches.shape[0], -1, side, side).float()
             grid = F.adaptive_avg_pool2d(grid, SIGLIP_GRID).flatten(2).transpose(1, 2)
             tokens = torch.cat([grid, out.pooler_output.float().unsqueeze(1)], dim=1)
-        return self.project(tokens)
+        return self.project(tokens) * self.gain
 SUFFIX = {"ids": None, "ends": None}
 
 
@@ -596,7 +611,8 @@ class Classifier(nn.Module):
             self.query_heads.append(query.to(lm_head.device))
             self.pooled_heads.append(pooled.to(lm_head.device))
         self.heads = nn.ModuleList(list(self.query_heads) + list(self.pooled_heads))
-        self.adapter = VisualAdapter(width, lm_head.device) if SIGLIP else None
+        rms = backbone(model).get_input_embeddings().weight.detach().float().pow(2).mean().sqrt().item()
+        self.adapter = VisualAdapter(width, lm_head.device, rms) if SIGLIP else None
         ADAPTER["count"] = self.adapter.count if self.adapter is not None else 0
 
     def forward(self, inputs, batch=None):
@@ -619,7 +635,7 @@ class Classifier(nn.Module):
         device = self.query_heads[0].weight.device
         query = [head(hidden[rows, start + end].float().to(device)) for head, end in zip(self.query_heads, SUFFIX["ends"])]
         weights = mask.unsqueeze(-1).to(hidden.dtype)
-        mean_state = ((hidden * weights).sum(1) / weights.sum(1)).float()
+        mean_state = (hidden.float() * weights.float()).sum(1) / weights.float().sum(1)
         pooled_state = torch.cat([hidden[rows, length - 1].float(), mean_state], dim=1).to(device)
         return {"query": query, "pooled": [head(pooled_state) for head in self.pooled_heads]}
 
@@ -767,6 +783,7 @@ def main(model_dir):
         keep = lambda rows: rows[rows["image_id"].isin(TOKENS)].reset_index(drop=True)
         print(f"cached token sequences: {len(TOKENS)}; train {len(train_rows)} -> {len(keep(train_rows))}, holdout {len(holdout_rows)} -> {len(keep(holdout_rows))}")
         train_rows, holdout_rows = keep(train_rows), keep(holdout_rows)
+        assert len(TOKENS) and len(train_rows) and len(holdout_rows), f"no token shards at {IMAGE_SIZE}px under {TOKENS_DIR}"
     if LIMIT:
         train_rows, holdout_rows = train_rows.iloc[:LIMIT], holdout_rows.iloc[: max(16, LIMIT // 4)]
     model_class = getattr(transformers, "AutoModelForMultimodalLM", None) or transformers.AutoModelForImageTextToText
@@ -805,7 +822,7 @@ def main(model_dir):
     print(f"{len(train_rows)} train images -> {len(examples)} examples/epoch, {total_steps} optimizer steps", flush=True)
     lora_params = [p for p in model.parameters() if p.requires_grad]
     groups = [{"params": lora_params, "lr": LR_LORA}, {"params": classifier.heads.parameters(), "lr": LR_HEAD}]
-    adapter_params = list(classifier.adapter.project.parameters()) if classifier.adapter is not None else []
+    adapter_params = (list(classifier.adapter.project.parameters()) + [classifier.adapter.gain]) if classifier.adapter is not None else []
     if adapter_params:
         groups.append({"params": adapter_params, "lr": LR_ADAPTER})
     optimizer = torch.optim.AdamW(groups, weight_decay=0.01)
@@ -821,13 +838,15 @@ def main(model_dir):
             torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
                         "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, checkpoint / "heads.pt")
             if classifier.adapter is not None:
-                torch.save(classifier.adapter.project.state_dict(), checkpoint / "visual_projector.pt")
+                torch.save({"project": classifier.adapter.project.state_dict(), "gain": classifier.adapter.gain.detach().cpu()}, checkpoint / "visual_projector.pt")
             print(f"checkpoint saved: {checkpoint}", flush=True)
             p_epoch, _ = predict(classifier, processor, device, holdout_rows)
             for variant in ("query", "pooled"):
                 score_predictions(holdout_rows, answers_from(holdout_rows, p_epoch[variant]),
                                   f"lora after epoch {epoch} of {EPOCHS} heads={variant} img{IMAGE_SIZE} lr{LR_LORA}")
         epoch += 1
+        optimizer.zero_grad(set_to_none=True)
+        step_before = step
         for batch_index, batch in enumerate(length_batches(examples, BATCH)):
             y = torch.tensor([targets(row, mirrored) for row, mirrored in batch], device=device)
             logits = classifier(batch_inputs(processor, device, batch), batch)
@@ -851,10 +870,12 @@ def main(model_dir):
                           f"peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB", flush=True)
                 if step >= total_steps:
                     break
+        if step == step_before:
+            raise RuntimeError("an epoch made no optimizer step (fewer batches than ACCUM?)")
 
     model.save_pretrained(OUT_DIR / "adapter")
     if classifier.adapter is not None:
-        torch.save(classifier.adapter.project.state_dict(), OUT_DIR / "visual_projector.pt")
+        torch.save({"project": classifier.adapter.project.state_dict(), "gain": classifier.adapter.gain.detach().cpu()}, OUT_DIR / "visual_projector.pt")
     torch.save({"query": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.query_heads)},
                 "pooled": {d: h.state_dict() for d, h in zip(DIMENSIONS, classifier.pooled_heads)}}, OUT_DIR / "heads.pt")
     probs, speed = predict(classifier, processor, device, holdout_rows)

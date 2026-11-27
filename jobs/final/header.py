@@ -12,6 +12,7 @@
 #   "six",
 #   "huggingface_hub",
 #   "py7zr",
+#   "easyocr",
 #   "scikit-learn",
 # ]
 # ///

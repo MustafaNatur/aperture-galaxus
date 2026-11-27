@@ -13,7 +13,7 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 
 
 def strip(text):
-    text = re.sub(r"^from (common|zeroshot_api|features|heads|imagetokens|train_lora)\b.*$", "", text, flags=re.M)
+    text = re.sub(r"^from (common|zeroshot_api|features|heads|imagetokens|train_lora|predict|postprocess|ocr)\b.*$", "", text, flags=re.M)
     return re.split(r"^if __name__ == \"__main__\":", text, flags=re.M)[0]
 
 
