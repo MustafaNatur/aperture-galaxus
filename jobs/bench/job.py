@@ -462,6 +462,9 @@ NO_VQ = os.environ.get("NO_VQ", "0") == "1"
 SIGLIP_TRAIN_BLOCKS = int(os.environ.get("SIGLIP_TRAIN_BLOCKS", "0"))
 LR_SIGLIP = float(os.environ.get("LR_SIGLIP", "2e-5"))
 MIRROR_ALL = os.environ.get("MIRROR_ALL", "0") == "1"
+DINO = os.environ.get("DINO", "")  # e.g. facebook/dinov2-large: a second, self-supervised image encoder (geometry)
+DINO_SIZE = int(os.environ.get("DINO_SIZE", "448"))
+DINO_TRAIN_BLOCKS = int(os.environ.get("DINO_TRAIN_BLOCKS", "0"))
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
@@ -472,13 +475,16 @@ EXTRA_IDS = {}
 
 def configure(config):
     """Restore the input layout a run was trained with (OCR line, SigLIP soft tokens), before building the Classifier."""
-    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS
+    global SIGLIP, SIGLIP_MODEL, SIGLIP_GRID, SIGLIP_DENSE, NO_VQ, SIGLIP_TRAIN_BLOCKS, DINO, DINO_SIZE, DINO_TRAIN_BLOCKS
     SIGLIP = bool(config.get("siglip"))
     SIGLIP_MODEL = config.get("siglip_model") or SIGLIP_MODEL
     SIGLIP_GRID = int(config.get("siglip_grid") or SIGLIP_GRID)
     SIGLIP_DENSE = bool(config.get("siglip_dense"))
     NO_VQ = bool(config.get("no_vq"))
     SIGLIP_TRAIN_BLOCKS = int(config.get("siglip_train_blocks") or 0)
+    DINO = config.get("dino") or ""
+    DINO_SIZE = int(config.get("dino_size") or DINO_SIZE)
+    DINO_TRAIN_BLOCKS = int(config.get("dino_train_blocks") or 0)
 
 
 def ocr_text_from_items(items, min_conf=0.3, max_chars=200):
@@ -550,6 +556,27 @@ class VisualAdapter(nn.Module):
                                      nn.LayerNorm(width, elementwise_affine=False)).to(device)
         self.gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
         self.count = (256 if SIGLIP_DENSE else SIGLIP_GRID * SIGLIP_GRID) + 1
+        self.dino, self.dino_trainable = None, []
+        if DINO:
+            # Second stream: DINOv2 (self-supervised, no captions) keeps geometry and orientation that SigLIP's
+            # caption-contrastive features largely drop. 448 px square -> 32x32 patches -> 2x2 unshuffle -> 256 + CLS.
+            from transformers import AutoImageProcessor
+
+            self.dino_processor = AutoImageProcessor.from_pretrained(DINO)
+            dino_dtype = torch.float32 if DINO_TRAIN_BLOCKS else torch.bfloat16
+            self.dino = AutoModel.from_pretrained(DINO, dtype=dino_dtype).to(device).eval()
+            for parameter in self.dino.parameters():
+                parameter.requires_grad_(False)
+            if DINO_TRAIN_BLOCKS:
+                for module in list(self.dino.encoder.layer[-DINO_TRAIN_BLOCKS:]) + [self.dino.layernorm]:
+                    for parameter in module.parameters():
+                        parameter.requires_grad_(True)
+                self.dino_trainable = [n for n, q in self.dino.named_parameters() if q.requires_grad]
+            dino_hidden = 4 * self.dino.config.hidden_size
+            self.dino_project = nn.Sequential(nn.LayerNorm(dino_hidden), nn.Linear(dino_hidden, width), nn.GELU(),
+                                              nn.Linear(width, width), nn.LayerNorm(width, elementwise_affine=False)).to(device)
+            self.dino_gain = nn.Parameter(torch.tensor(float(embedding_rms), device=device))
+            self.count += 257
 
     @staticmethod
     def load(item, side=512):
@@ -576,7 +603,8 @@ class VisualAdapter(nn.Module):
 
     def forward(self, batch):
         device = self.project[0].weight.device
-        pixels = self.processor.image_processor(images=self.images(batch), return_tensors="pt")["pixel_values"]
+        images = self.images(batch)
+        pixels = self.processor.image_processor(images=images, return_tensors="pt")["pixel_values"]
         grad = bool(self.trainable) and torch.is_grad_enabled() and self.project.training
         with torch.set_grad_enabled(grad), torch.autocast("cuda", dtype=torch.bfloat16):
             out = self.encoder(pixel_values=pixels.to(device, next(self.encoder.parameters()).dtype))
@@ -592,7 +620,25 @@ class VisualAdapter(nn.Module):
             else:
                 grid = F.adaptive_avg_pool2d(grid, SIGLIP_GRID).flatten(2).transpose(1, 2)
             tokens = torch.cat([grid, pooled], dim=1)
-        return self.project(tokens) * self.gain
+        soft = self.project(tokens) * self.gain
+        if self.dino is None:
+            return soft
+        from PIL import Image as PILImage
+
+        squares = [image.resize((DINO_SIZE, DINO_SIZE), PILImage.BICUBIC) for image in images]
+        dino_pixels = self.dino_processor(images=squares, return_tensors="pt", do_resize=False, do_center_crop=False)["pixel_values"]
+        dino_grad = bool(self.dino_trainable) and torch.is_grad_enabled() and self.project.training
+        with torch.set_grad_enabled(dino_grad), torch.autocast("cuda", dtype=torch.bfloat16):
+            hidden = self.dino(pixel_values=dino_pixels.to(device, next(self.dino.parameters()).dtype)).last_hidden_state
+        with torch.set_grad_enabled(dino_grad):
+            hidden = hidden.float()
+            cls, patches = hidden[:, :1], hidden[:, 1:]
+            side = int(patches.shape[1] ** 0.5)
+            grid = patches.transpose(1, 2).reshape(patches.shape[0], -1, side, side)
+            grid = F.adaptive_avg_pool2d(grid, 32) if side != 32 else grid
+            grid = F.pixel_unshuffle(grid, 2).flatten(2).transpose(1, 2)
+            dino_tokens = torch.cat([grid, cls.repeat(1, 1, 4)], dim=1)
+        return torch.cat([soft, self.dino_project(dino_tokens) * self.dino_gain], dim=1)
 SUFFIX = {"ids": None, "ends": None}
 
 
@@ -695,17 +741,27 @@ def adapter_state(adapter):
     if adapter.trainable:
         named = dict(adapter.encoder.named_parameters())
         state["encoder"] = {n: named[n].detach().cpu() for n in adapter.trainable}
+    if adapter.dino is not None:
+        state["dino_project"] = adapter.dino_project.state_dict()
+        state["dino_gain"] = adapter.dino_gain.detach().cpu()
+        if adapter.dino_trainable:
+            named = dict(adapter.dino.named_parameters())
+            state["dino_encoder"] = {n: named[n].detach().cpu() for n in adapter.dino_trainable}
     return state
 
 
 def load_adapter_state(adapter, state):
     adapter.project.load_state_dict(state["project"])
     adapter.gain.data.copy_(state["gain"])
-    if state.get("encoder"):
-        named = dict(adapter.encoder.named_parameters())
-        with torch.no_grad():
-            for n, value in state["encoder"].items():
-                named[n].copy_(value.to(named[n].device, named[n].dtype))
+    for key, module in (("encoder", adapter.encoder), ("dino_encoder", adapter.dino)):
+        if state.get(key):
+            named = dict(module.named_parameters())
+            with torch.no_grad():
+                for n, value in state[key].items():
+                    named[n].copy_(value.to(named[n].device, named[n].dtype))
+    if adapter.dino is not None:
+        adapter.dino_project.load_state_dict(state["dino_project"])
+        adapter.dino_gain.data.copy_(state["dino_gain"])
 
 
 def backbone(model):
@@ -977,7 +1033,7 @@ def main(model_dir):
                "ocr": bool(OCR_DIR), "siglip": SIGLIP, "siglip_model": SIGLIP_MODEL if SIGLIP else None, "siglip_grid": SIGLIP_GRID,
                "siglip_dense": SIGLIP_DENSE, "no_vq": NO_VQ, "siglip_train_blocks": SIGLIP_TRAIN_BLOCKS,
                "lr_siglip": LR_SIGLIP, "mirror_all": MIRROR_ALL,
-               "fold": FOLD, "nfolds": NFOLDS},
+               "fold": FOLD, "nfolds": NFOLDS, "dino": DINO, "dino_size": DINO_SIZE, "dino_train_blocks": DINO_TRAIN_BLOCKS},
               open(OUT_DIR / "run_config.json", "w"), indent=1)
     examples = training_examples(train_rows)
     steps_per_epoch = math.ceil(len(examples) / (BATCH * ACCUM))
@@ -986,9 +1042,13 @@ def main(model_dir):
     lora_params = [p for p in model.parameters() if p.requires_grad]
     groups = [{"params": lora_params, "lr": LR_LORA}, {"params": classifier.heads.parameters(), "lr": LR_HEAD}]
     adapter_params = (list(classifier.adapter.project.parameters()) + [classifier.adapter.gain]) if classifier.adapter is not None else []
+    if classifier.adapter is not None and classifier.adapter.dino is not None:
+        adapter_params += list(classifier.adapter.dino_project.parameters()) + [classifier.adapter.dino_gain]
     if adapter_params:
         groups.append({"params": adapter_params, "lr": LR_ADAPTER})
     siglip_params = [q for q in classifier.adapter.encoder.parameters() if q.requires_grad] if classifier.adapter is not None else []
+    if classifier.adapter is not None and classifier.adapter.dino is not None:
+        siglip_params += [q for q in classifier.adapter.dino.parameters() if q.requires_grad]
     if siglip_params:
         groups.append({"params": siglip_params, "lr": LR_SIGLIP})
         adapter_params = adapter_params + siglip_params
