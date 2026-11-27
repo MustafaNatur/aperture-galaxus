@@ -114,6 +114,10 @@ def frozen_split():
         in_fold = labeled["product_id"].map(folds) == FOLD
         return labeled[~in_fold].reset_index(drop=True), labeled[in_fold].reset_index(drop=True)
     is_holdout = labeled["product_id"].isin(holdout_products)
+    if os.environ.get("ALL_DATA") == "1":
+        # Final models: train on every labelled image. The "holdout" returned is then seen in training, so its scores
+        # only check that the pipeline runs; real estimates come from the frozen-holdout runs and the 3-fold OOF.
+        return labeled.reset_index(drop=True), labeled[is_holdout].reset_index(drop=True)
     return labeled[~is_holdout].reset_index(drop=True), labeled[is_holdout].reset_index(drop=True)
 
 
