@@ -33,6 +33,7 @@ def find_data_dir():
 DATA_DIR = find_data_dir()
 WORK_DIR = Path(os.environ["GALAXUS_WORK"]) if os.environ.get("GALAXUS_WORK") else (
     Path("/kaggle/working") if Path("/kaggle/working").exists() else REPO_DIR / "data")
+WORK_DIR.mkdir(parents=True, exist_ok=True)
 RUNS_DIR = WORK_DIR / "runs"
 SPLIT_FILE = WORK_DIR / "holdout_products.txt"
 

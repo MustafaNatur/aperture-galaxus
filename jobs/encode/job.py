@@ -70,6 +70,7 @@ def find_data_dir():
 DATA_DIR = find_data_dir()
 WORK_DIR = Path(os.environ["GALAXUS_WORK"]) if os.environ.get("GALAXUS_WORK") else (
     Path("/kaggle/working") if Path("/kaggle/working").exists() else REPO_DIR / "data")
+WORK_DIR.mkdir(parents=True, exist_ok=True)
 RUNS_DIR = WORK_DIR / "runs"
 SPLIT_FILE = WORK_DIR / "holdout_products.txt"
 
@@ -282,7 +283,7 @@ def load_shards(paths, image_size=None):
     out = {}
     for path in paths:
         shard = np.load(path)
-        if image_size is not None and "image_size" in shard and int(shard["image_size"]) != image_size:
+        if image_size is not None and ("image_size" not in shard or int(shard["image_size"]) != image_size):
             continue
         tokens, offsets = shard["tokens"], shard["offsets"]
         for i, image_id in enumerate(shard["ids"].tolist()):
