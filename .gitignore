@@ -40,3 +40,7 @@ img_*.jpg
 img_*.png
 labeling_guideline.*
 kernels/aperture-ocr-retry/
+docs/deck/review/
+docs/deck/img/
+docs/deck/*.pdf
+docs/deck/fonts/

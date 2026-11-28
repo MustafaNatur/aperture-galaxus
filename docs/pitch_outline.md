@@ -81,7 +81,7 @@ Everything in the deck supports one of its two halves:
   g(x) − g(mirror x) is added to the left/right logits. Mirroring the input swaps left and right in the output
   **exactly, by construction** (unit-tested), so left vs right can only come from features that see direction.
 - **Pad, don't stretch:** the encoder used to squash every image into a square, distorting shape and angle. Padding to
-  a white square: **+2.9 holdout points, every dimension up** (perspective 0.815 → 0.851).
+  a white square: **+2.9 holdout points, no dimension worse** (perspective 0.815 → 0.851).
 - **Adaptive flip TTA:** the mirrored second view runs only where the model is unsure (perspective confidence < 0.7,
   27% of images). It keeps full-TTA accuracy at 1.6× its speed.
 - Out-of-fold over all 11,876 labelled images: perspective 0.806 single view → **0.828** with the head.
