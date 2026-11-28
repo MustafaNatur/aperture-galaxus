@@ -24,12 +24,12 @@ Everything in the deck supports one of its two halves:
 
 | Criterion | Weight | Our claim | Slides |
 |---|---|---|---|
-| Performance | 30% | 2A: 0.837 holdout (between the Flash 0.806 and Qwen 0.917 lines, which are dev numbers); final [TBD: final holdout of the selected run], Kaggle [TBD: Kaggle public score] | 6 |
+| Performance | 30% | Dev 0.907 submitted (0.912 with 4 models); between Flash 0.806 and Qwen 0.917; best other team 0.864 | 6 |
 | Innovation | 20% | Soft image tokens in place of Apertus's VQ span; heads from Apertus's own `lm_head`; exactly mirror-equivariant direction head; orientation encoder | 3, 5 |
-| Speed and resources | 20% | One forward pass, no generation, no fp32 VQ encoder; 16 img/s on one H200; L40S [TBD: L40S end-to-end img/s, dry run] | 7 |
+| Speed and resources | 20% | One forward pass, no generation, no fp32 VQ encoder, no OCR; 9.6 img/s submitted / 12.1 fast on one L40S; ≈ $5.2 per 100k | 7 |
 | Insights | 15% | Prompting at chance; VQ codes are the bottleneck; perspective is chirality, not noise; calibration gives 0; tuning SigLIP costs text | 2, 4, 8 |
 | Code quality | 15% | Frozen hashed split, cross-fitted post-processing, per-epoch checkpoints, one base model with named adapters | 9 |
-| Bonus | — | Perspective (bar 0.866): 0.731 → [TBD: perspective of the selected run]; label-error list [TBD: n] | 5, 9 |
+| Bonus | — | Perspective (bar 0.866): holdout 0.731 → 0.851–0.86; OOF 0.806 → 0.828; label-error list: 162 confirmed | 5, 9 |
 
 ## Speakers
 
@@ -77,60 +77,63 @@ Everything in the deck supports one of its two halves:
 
 ### 5. Fix 2: teach it left from right (3:10–4:10)
 
-- **Flip TTA:** score the image and its mirror, swap back, average. **+9.2 perspective points** (CI +2.5..+15.7).
-- **Tuned encoder (run 3P):** epoch-1 perspective 0.66–0.70 vs 0.59–0.61. But text_language dropped (0.72 vs 0.83),
-  which is a measured trade-off.
-- **Orientation encoder + direction head (runs 4A/4B):** Orient Anything (DINOv2-L fine-tuned for object orientation,
-  CC-BY-4.0) as a second image stream. Each image and its mirror sit in one batch. A score g(x) − g(mirror x) is added
-  to the left/right logits, so the output is **exactly mirror-equivariant by construction** (unit-tested).
-- Result: [TBD: final holdout of run 4A] / [TBD: perspective of run 4A].
-- Visual: the formula with a mirror icon. Left and right swap, and nothing else moves.
+- **Mirror-equivariant direction head:** each training image sits in a batch with its mirror; a score
+  g(x) − g(mirror x) is added to the left/right logits. Mirroring the input swaps left and right in the output
+  **exactly, by construction** (unit-tested), so left vs right can only come from features that see direction.
+- **Pad, don't stretch:** the encoder used to squash every image into a square, distorting shape and angle. Padding to
+  a white square: **+2.9 holdout points, every dimension up** (perspective 0.815 → 0.851).
+- **Adaptive flip TTA:** the mirrored second view runs only where the model is unsure (perspective confidence < 0.7,
+  27% of images). It keeps full-TTA accuracy at 1.6× its speed.
+- Out-of-fold over all 11,876 labelled images: perspective 0.806 single view → **0.828** with the head.
+- Visual: the formula with a mirror icon; image vs mirror, left and right swap, nothing else moves.
 
 ### 6. Results (4:10–5:00)
 
-- Your `metric.py`, frozen product-level holdout (600 images / 378 products, hash `96b1a7d62230bd00`).
-- The ladder: 0.220 floor → 0.227 zero-shot → 0.782 own VQ codes → 0.837 soft tokens + TTA →
-  [TBD: final holdout of the selected run].
-- Per dimension for 2A: subject 0.849, background 0.898, perspective 0.731, individuals 0.978,
-  text_classification 0.710, text_language 0.854.
-- Kaggle public: [TBD: Kaggle public score]. Fold ensemble: [TBD: OOF / ensemble score].
-- Say it plainly: our holdout numbers are not the dev numbers. Overall sd is about 1.6 points.
-- Visual: the ladder as bars; the per-dimension row with perspective highlighted.
+- Your `metric.py`, public dev leaderboard: **0.9074** submitted (adaptive TTA); best other team 0.864 at the time.
+- The ladder (holdout): 0.220 floor → 0.227 zero-shot → 0.782 own VQ codes → 0.837 soft tokens → 0.866 left/right
+  → 0.878 padding; dev 0.907 with all data, dev self-training, rare-class repeats and synthetic overlays.
+- **Synthetic overlays** for the rarest class: generated seals, promo stickers and pictograms pasted on text-free
+  images: certification_seal F1 0.529 → 0.643 (out-of-fold, 12k images).
+- Say it plainly: 0.907 vs Qwen's 0.917 on dev; dev is slightly flattered by self-training on dev images (teacher
+  labels, never the real ones); our out-of-fold estimate for unseen images is ≈ 0.89–0.90.
+- Visual: the ladder as bars; Qwen and Flash as lines.
 
-### 7. Speed and cost (5:00–5:40)
+### 7. One pipeline, three operating points (5:00–5:40)
 
-- One forward pass per image, no generation. Dropping VQ removed the slowest stage: the strict-fp32 encoder ran at
-  13.5 img/s on an L40S on its own.
-- Measured: **16 img/s end to end on one H200**, including SigLIP preprocessing and both TTA views. The final set
-  takes about 5.5 minutes.
-- Production on an L40S (your no-H200 requirement): [TBD: L40S end-to-end img/s, dry run], so
-  [TBD: $ per 100k on L40S] per 100k images, against about $2.0 for your Qwen at 25 img/s.
-- Visual: one big number, plus the cost formula 27.8 × $/h ÷ img/s.
+| Operating point | Dev | L40S img/s | $ per 100k |
+|---|---|---|---|
+| Fast: 1 model, 1 view | 0.904 | 12.1 | ≈ 4.1 |
+| **Recommended: adaptive TTA (submitted)** | **0.907** | **9.6** | **≈ 5.2** |
+| Accurate: 4-model ensemble | 0.912 | ≈ 1.5 | ≈ 30+ |
+| Your Qwen 3.5 9B | 0.917 | ≈ 25 | ≈ 2.0 |
+
+- All measured end to end on one L40S over all 5,261 dev images; the final set takes ≈ 9 minutes.
+- Speed engineering: 2.9 → 12.1 img/s (dropped OCR, single view, FP8 with 99.6% agreement, decode once).
+- Galaxus picks the operating point; the code is the same.
+- Visual: the trade-off curve, our three points and Qwen.
 
 ### 8. What did not work, so you can skip it (5:40–6:15)
 
-- **transformers 5.24** silently loads a random Apertus vision tokenizer (key-name mismatch). Use the swiss-ai fork
-  and print the loading info.
-- **T4s:** fp16 gives NaN from layer 3, and bf16 takes 3–5.6 s per image.
-- **VQ precision:** half precision flips ~7% of the codes, and TF32 ~0.9%. It has to be strict fp32.
-- **Calibration** (bias, τ, constraints, product pooling, all cross-fitted): exactly zero gain over raw argmax.
-- Visual: four rows, each with a red cross and a one-line fix.
+- **OCR:** 2.4× slower and *worse* text_language (multilingual packs pull it to the wrong language). Dropped.
+- **More encoder:** tuning SigLIP or orientation blocks, DINOv2-448, SigLIP2-giant, image tiles: no gain or worse.
+- **Calibration** (bias, τ, constraints, product pooling; cross-fitted on 12k images): zero gain.
+- **Pitfalls:** transformers 5.24 silently loads a random Apertus vision tokenizer; VQ codes need strict fp32.
+- Visual: rows with a red cross and a one-line reason.
 
 ### 9. Ready to adopt (6:15–6:40)
 
-- Open weights, one GPU, no network at runtime: on-premise, air-gapped or Swiss cloud.
-- Helpers only feed Apertus: SigLIP2 and Orient Anything give image tokens, and EasyOCR gives one line of text (it
-  finds text on 95.8% of images that have text). Apertus makes every decision.
-- One base model with several named LoRA adapters: a fold ensemble without reloading. Checkpoints are uploaded every
-  epoch.
-- `predict.py` in, csv out; `submit.py` validates the file like Kaggle does. Weights: [TBD: HF repo, revision].
-- Label-error list sent to your team: [TBD: n] suspected errors.
+- Open weights, one GPU, no network at runtime: on-premise, air-gapped or Swiss cloud. Apertus makes every decision;
+  SigLIP2 only supplies image tokens. No OCR, no second encoder in the submitted pipeline.
+- `predict.py` in, csv out; `submit.py` validates the file like Kaggle does. Weights on Hugging Face:
+  `mi11ion/aperture-galaxus-apertus` (revision in the report).
+- **162 confirmed label errors** sent to your team, with the systematic patterns behind them (printed text counted as
+  an overlay, food in its own pack labelled packaging, product names labelled English).
 
 ### 10. Close (6:40–7:00)
 
 - "Apertus didn't need a bigger brain. It needed better eyes and a sense of left and right."
-- Three numbers: [TBD: final holdout of the selected run], [TBD: L40S img/s], [TBD: $ per 100k].
-- Next: [TBD: next step, e.g. distilling orientation into the SigLIP stream, if 4A wins].
+- Three numbers: **0.907** dev · **9.6 img/s** on one L40S · **162** label errors for your data team.
+- Next: distil the 4-model ensemble into the single fast model; per-product-group perspective priors.
 
 ### Backup (not presented)
 
@@ -152,15 +155,15 @@ Everything in the deck supports one of its two halves:
 
 ## Likely questions, short answers
 
-- **Does Apertus do the classification?** Yes. The helpers produce input tokens and an OCR line. Every class score
-  is a head on Apertus's hidden states, initialised from its own output layer. The hosts confirmed that the
-  multi-step pipeline is fine.
-- **Why not Apertus's own image tokens?** We measured them: 0.782 at epoch 1, and they need a strict-fp32 encoder.
-  Soft tokens: 0.837, and faster.
-- **Isn't left/right just label noise?** Mirror pairs in train are labelled consistently (8/8), and near-duplicates
-  agree 94% on perspective. The model was nearly flip-invariant (51% same answer on the mirror).
-- **Does flip TTA throw away real priors?** Yes, for one-sided product groups (kettles, footwear). The holdout barely
-  contains them, so we can't measure it, and we say so.
-- **Why not generate JSON like Qwen?** One pass scores all 41 classes. There is no decoding and no parsing failure.
-- **Does it run on an L40S?** [TBD: L40S end-to-end img/s, dry run, and peak memory].
-- **Can we rerun it?** Commit [TBD: final commit], weights [TBD: repo, revision], split hash `96b1a7d62230bd00`.
+- **Does Apertus do the classification?** Yes. SigLIP2 only produces input tokens; every class score is a head on
+  Apertus's hidden states, initialised from its own output layer. The hosts confirmed open helpers are fine.
+- **Why not Apertus's own image tokens?** Measured: 0.782 at epoch 1 and a strict-fp32 encoder; soft tokens beat them
+  and are faster.
+- **Isn't left/right just label noise?** Mirror pairs in train are labelled consistently (8/8); the model was nearly
+  flip-invariant before the fix (same answer on the mirror 51% of the time).
+- **Why below Qwen?** 0.907 vs 0.917 on dev. Our 4-model ensemble reaches 0.912; the remaining gap is mostly rare
+  classes (certification_seal, text classification `other`, rare languages), where a few dozen cells decide.
+- **Is dev self-training leakage?** No dev label is ever used; the soft targets come from our own models. It flatters
+  dev slightly, so we quote the out-of-fold estimate (≈ 0.89–0.90) for unseen images.
+- **Does it run on an L40S?** Yes: 9.6 img/s submitted, 12.1 img/s fast mode, peak memory in the report.
+- **Can we rerun it?** Commit and weights revision in report section 7; one command, `src/predict.py`.
