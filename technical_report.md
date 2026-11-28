@@ -4,7 +4,7 @@
 - **Challenge:** Hack Apertus x Galaxus: product image classification
 - **Event:** On-site Zurich
 - **Team:** aperture — Roman Zhuzhgov, Krishna Patidar, Mustafa Natur
-- **Demo:** [TBD: demo video link]
+- **Demo:** https://youtu.be/ALDDU6oqiMo
 
 > Scores are mean macro-F1 from the organisers' `metric.py`, under three labelled protocols: **dev** = Kaggle public
 > leaderboard (5,261 images); **OOF** = 3-fold out-of-fold by product over all 11,876 labelled train images;
