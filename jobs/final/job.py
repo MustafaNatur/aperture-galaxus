@@ -609,6 +609,9 @@ EPOCH_EVAL = os.environ.get("EPOCH_EVAL", "1") == "1"  # score the holdout after
 IMAGE_SPAN = {"boi": None, "eoi": None}
 LR_ADAPTER = float(os.environ.get("LR_ADAPTER", "5e-4"))
 FLIP_TTA = os.environ.get("FLIP_TTA", "1") == "1"
+# ADAPTIVE_TTA=t: the mirrored second view runs only for images whose single-view perspective confidence is below t
+# (out-of-fold: t=0.7 mirrors ~37% of images and keeps nearly all of the perspective gain of full flip TTA).
+ADAPTIVE_TTA = float(os.environ.get("ADAPTIVE_TTA", "0"))
 OCR_LIVE = {"on": False}
 USE_OCR = {"on": True}  # per ensemble member: only members trained with the OCR line get it  # inference: OCR runs in a background thread; extra_ids waits for an image's text
 ON_CHECKPOINT = []  # callbacks(path) run after each saved checkpoint, e.g. an upload, so a cancelled job keeps its epochs
@@ -1223,18 +1226,32 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
     torch.cuda.synchronize()
     PROFILE.update(images=0.0, encoders=0.0)
     started = time.time()
-    for start in range(0, len(order), batch_size):
-        index = order[start : start + batch_size]
-        views = (False, True) if tta else (False,)
-        batch = [(records[i], mirrored) for mirrored in views for i in index]  # both views in one forward pass
-        logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"), batch)
-        for v, mirrored in enumerate(views):
-            part = slice(v * len(index), (v + 1) * len(index))
-            for variant in ("query", "pooled"):
-                for d, l in zip(DIMENSIONS, logits[variant]):
-                    probs[variant + ("_flip" if mirrored else "")][d][index] = F.softmax(l[part].float(), -1).cpu().numpy()
-                raw[(variant, mirrored)][index] = logits[variant][DIMENSIONS.index("perspective")][part].float().cpu().numpy()
-            direction[mirrored][index] = logits["direction"][part].float().cpu().numpy()
+    adaptive = tta and ADAPTIVE_TTA > 0
+
+    def run(order_subset, views):
+        for start in range(0, len(order_subset), batch_size):
+            index = order_subset[start : start + batch_size]
+            batch = [(records[i], mirrored) for mirrored in views for i in index]  # all views in one forward pass
+            logits = classifier(batch_inputs(processor, device, batch, "/tmp/pred_imgs"), batch)
+            for v, mirrored in enumerate(views):
+                part = slice(v * len(index), (v + 1) * len(index))
+                for variant in ("query", "pooled"):
+                    for d, l in zip(DIMENSIONS, logits[variant]):
+                        probs[variant + ("_flip" if mirrored else "")][d][index] = F.softmax(l[part].float(), -1).cpu().numpy()
+                    raw[(variant, mirrored)][index] = logits[variant][DIMENSIONS.index("perspective")][part].float().cpu().numpy()
+                direction[mirrored][index] = logits["direction"][part].float().cpu().numpy()
+
+    if adaptive:
+        run(order, (False,))
+        confidence = probs["query"]["perspective"].max(1)
+        second = [i for i in order if confidence[i] < ADAPTIVE_TTA]
+        run(second, (True,))
+        uncertain = np.zeros(len(records), dtype=bool)
+        uncertain[second] = True
+        print(f"adaptive TTA: mirrored view for {len(second)} of {len(records)} images "
+              f"(perspective confidence < {ADAPTIVE_TTA})", flush=True)
+    else:
+        run(order, (False, True) if tta else (False,))
     torch.cuda.synchronize()
     seconds = time.time() - started
     if classifier.adapter is not None:
@@ -1266,6 +1283,12 @@ def predict(classifier, processor, device, rows, batch_size=PRED_BATCH):
             eq = dict(probs[variant + "_tta"])
             eq["perspective"] = F.softmax(z, -1).numpy()
             probs[variant + "_eq"] = eq
+        if adaptive:
+            # Confident images keep their single-view answer in every TTA/equivariant variant.
+            for name in ("query_tta", "pooled_tta", "query_eq", "pooled_eq"):
+                base = name.split("_")[0]
+                probs[name] = {d: np.where(uncertain[:, None], probs[name][d], probs[base][d]) for d in DIMENSIONS}
+            probs["avg_tta"] = {d: (probs["query_tta"][d] + probs["pooled_tta"][d]) / 2 for d in DIMENSIONS}
     classifier.train()
     return probs, len(records) / max(seconds, 1e-9)
 
