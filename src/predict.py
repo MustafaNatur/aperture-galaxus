@@ -65,11 +65,10 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
     configs = [json.load(open(r / "run_config.json")) if (r / "run_config.json").exists() else {} for r in runs]
     def layout(c):
         """Input-layout keys with the same defaults configure() applies (older runs lack the newer keys)."""
-        return {"image_size": c.get("image_size", 384), "ocr": bool(c.get("ocr")), "siglip": bool(c.get("siglip")),
-                "siglip_dense": bool(c.get("siglip_dense")), "no_vq": bool(c.get("no_vq")), "dino": c.get("dino") or "",
-                "dino_size": int(c.get("dino_size") or 448) if c.get("dino") else 0, "dino_init": c.get("dino_init") or "",
-                "soft_grid": int(c.get("soft_grid") or 16), "siglip_pad": bool(c.get("siglip_pad")),
-                "siglip_tiles": bool(c.get("siglip_tiles")), "prompt": c.get("prompt"), "queries": c.get("queries")}
+        # Only inputs shared by all members must match: the prompt tokens (NO_VQ) and the query layout. OCR, image
+        # streams, padding and tiles are rebuilt per member by configure() (OCR text only for members trained with it).
+        return {"siglip": bool(c.get("siglip")), "no_vq": bool(c.get("no_vq")), "prompt": c.get("prompt"),
+                "queries": c.get("queries")}
 
     for r, c in zip(runs[1:], configs[1:]):
         a, b = layout(configs[0]), layout(c)
@@ -115,7 +114,7 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
     encode_seconds = time.time() - t0
     ocr_seconds = 0.0
     ocr_thread = None
-    if run_config.get("ocr"):
+    if any(c.get("ocr") for c in configs):  # OCR once, if any member was trained with it
         # OCR runs in the background, in the order predict() consumes images (by sequence length), so it overlaps
         # model loading, image encoding and the Apertus pass; each batch waits only for its own images' text.
         import threading
