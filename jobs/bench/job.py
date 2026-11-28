@@ -656,6 +656,11 @@ def load_ocr(ocr_dir, min_conf=0.3, max_chars=200):
     print(f"OCR text for {len(OCR_TEXT)} images ({sum(bool(t) for t in OCR_TEXT.values())} with text, {failed} OCR failures)", flush=True)
 
 
+def set_adaptive_tta(threshold):
+    global ADAPTIVE_TTA
+    ADAPTIVE_TTA = float(threshold)
+
+
 def set_flip_tta(enabled):
     global FLIP_TTA
     FLIP_TTA = bool(enabled)

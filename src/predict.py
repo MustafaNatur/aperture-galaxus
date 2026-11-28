@@ -20,7 +20,7 @@ import torch
 from common import CLASSES, DIMENSIONS, prepared_jpeg, read_part
 from imagetokens import conversation, encode_row, load_vision_tokenizer
 from postprocess import finalize
-from train_lora import OCR_LIVE, OCR_TEXT, TOKENS, Classifier, configure, context, load_adapter_state, ocr_text_from_items, predict, seq_len, set_flip_tta, set_image_span  # noqa: E501
+from train_lora import OCR_LIVE, OCR_TEXT, TOKENS, Classifier, configure, context, load_adapter_state, ocr_text_from_items, predict, seq_len, set_adaptive_tta, set_flip_tta, set_image_span  # noqa: E501
 from ocr import collect_ocr, make_readers, ocr_image, start_ocr_processes
 
 
@@ -138,6 +138,17 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
     # Mirrored second view only if some run's chosen heads need it (or INFER_TTA forces it on/off).
     wanted = [os.environ.get("BEST_HEADS") or chosen_heads(r) for r in runs]
     infer_tta = {"0": False, "1": True}.get(os.environ.get("INFER_TTA", ""), any(v.endswith(("_tta", "_eq")) for v in wanted))
+    # Adaptive TTA threshold: env, else the published run's own setting (holdout_score.json "adaptive_tta").
+    if os.environ.get("ADAPTIVE_TTA") is None:
+        for r in runs:
+            for folder in (r, r.parent):
+                if (folder / "holdout_score.json").exists():
+                    threshold = json.load(open(folder / "holdout_score.json")).get("adaptive_tta")
+                    if threshold:
+                        set_adaptive_tta(threshold)
+                    break
+    else:
+        set_adaptive_tta(os.environ["ADAPTIVE_TTA"])
     set_flip_tta(infer_tta)
     del vision_tokenizer
     torch.cuda.empty_cache()
