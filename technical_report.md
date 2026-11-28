@@ -277,11 +277,11 @@ worker processes + FP8 5.2 → no OCR, FP8, single view 12.1 (4.2× overall); ad
 
 ### 7.8 Optional: label errors
 
-We send **162 confirmed label errors** to the hosts as a csv by direct message (never committed): subject 50, text_classification 43,
-background 30, text_language 22, perspective 9, individuals 8. Candidates came from confident learning on OOF
+We send **157 confirmed label errors** to the hosts as a csv by direct message (never committed): subject 50, text_classification 43,
+background 30, text_language 17, perspective 9, individuals 8. Candidates came from confident learning on OOF
 probabilities and product-consistency checks; each was checked by eye against the guideline. Systematic patterns:
 printed text counted as an overlay; food in its own pack labelled `packaging`; supplement %NRV tables labelled
-`none`; full-bleed images labelled `color`; product names treated as English; the tie-break language rule missed.
+`none`; full-bleed images labelled `color`; branding treated as English; the tie-break language rule missed.
 
 ## License
 

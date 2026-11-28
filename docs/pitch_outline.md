@@ -29,7 +29,7 @@ Everything in the deck supports one of its two halves:
 | Speed and resources | 20% | One forward pass, no generation, no fp32 VQ encoder, no OCR; 9.6 img/s submitted / 12.1 fast on one L40S; ≈ $5.2 per 100k | 7 |
 | Insights | 15% | Prompting at chance; VQ codes are the bottleneck; perspective is chirality, not noise; calibration gives 0; tuning SigLIP costs text | 2, 4, 8 |
 | Code quality | 15% | Frozen hashed split, cross-fitted post-processing, per-epoch checkpoints, one base model with named adapters | 9 |
-| Bonus | — | Perspective (bar 0.866): holdout 0.731 → 0.851–0.86; OOF 0.806 → 0.828; label-error list: 162 confirmed | 5, 9 |
+| Bonus | — | Perspective (bar 0.866): holdout 0.731 → 0.851–0.86; OOF 0.806 → 0.828; label-error list: 157 confirmed | 5, 9 |
 
 ## Speakers
 
@@ -126,13 +126,13 @@ Everything in the deck supports one of its two halves:
   SigLIP2 only supplies image tokens. No OCR, no second encoder in the submitted pipeline.
 - `predict.py` in, csv out; `submit.py` validates the file like Kaggle does. Weights on Hugging Face:
   `mi11ion/aperture-galaxus-apertus` (revision in the report).
-- **162 confirmed label errors** sent to your team, with the systematic patterns behind them (printed text counted as
-  an overlay, food in its own pack labelled packaging, product names labelled English).
+- **157 confirmed label errors** sent to your team, with the systematic patterns behind them (printed text counted as
+  an overlay, food in its own pack labelled packaging, branding labelled English).
 
 ### 10. Close (6:40–7:00)
 
 - "Apertus didn't need a bigger brain. It needed better eyes and a sense of left and right."
-- Three numbers: **0.907** dev · **9.6 img/s** on one L40S · **162** label errors for your data team.
+- Three numbers: **0.907** dev · **9.6 img/s** on one L40S · **157** label errors for your data team.
 - Next: distil the 4-model ensemble into the single fast model; per-product-group perspective priors.
 
 ### Backup (not presented)
