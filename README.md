@@ -17,7 +17,7 @@ where Apertus is unsure. Apertus makes every decision.
 - **Technical report:** [technical_report.md](technical_report.md) · PDF: [aperture_Report.pdf](aperture_Report.pdf)
 - **Demo video:** https://youtu.be/ALDDU6oqiMo
 - **Weights:** [huggingface.co/mi11ion/aperture-galaxus-apertus](https://huggingface.co/mi11ion/aperture-galaxus-apertus),
-  folder `final-best-a`, revision `885e23cb5fdc9d2a860d566d2c22d60071e194fb`
+  folder `final-best-a`, revision `9015b7f8a895400e7bfac046ef0031adb87302b3`
 - **Code:** `src/` (training `train_lora.py`, inference `predict.py`, submission `submit.py`); `jobs/` bundles it into
   self-contained Hugging Face Jobs scripts with declared dependencies (`jobs/build.py`).
 
@@ -37,7 +37,7 @@ uv pip install --exclude-newer 2026-11-28T08:00:00Z "torch>=2.6" \
 
 ```bash
 hf download swiss-ai/Apertus-v1.5-8B --revision 1519de0ae7f3d114879291810a58259966f64c99 --local-dir apertus8b
-hf download mi11ion/aperture-galaxus-apertus --revision 885e23cb5fdc9d2a860d566d2c22d60071e194fb \
+hf download mi11ion/aperture-galaxus-apertus --revision 9015b7f8a895400e7bfac046ef0031adb87302b3 \
     --include "final-best-a/*" --local-dir weights
 hf download google/siglip2-so400m-patch16-512 --revision main   # main = ceea1cba8130d8271436da4828633198c176a775
 export GALAXUS_DATA=/path/to/kaggle-data HF_HUB_OFFLINE=1 FP8=1
