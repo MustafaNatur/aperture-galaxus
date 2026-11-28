@@ -19,15 +19,21 @@ where Apertus is unsure. Apertus makes every decision.
 - **Weights:** [huggingface.co/mi11ion/aperture-galaxus-apertus](https://huggingface.co/mi11ion/aperture-galaxus-apertus),
   folder `final-best-a`, revision `885e23cb5fdc9d2a860d566d2c22d60071e194fb`
 - **Code:** `src/` (training `train_lora.py`, inference `predict.py`, submission `submit.py`); `jobs/` bundles it into
-  self-contained Hugging Face Jobs scripts with pinned dependencies (`jobs/build.py`).
+  self-contained Hugging Face Jobs scripts with declared dependencies (`jobs/build.py`).
 
 ### Setup and inference
 
-Needs a GPU with ≥ 32 GB (L40S or larger; `FP8=1` needs Ada or Hopper, otherwise bf16), Python 3.12 and
-[uv](https://docs.astral.sh/uv/). Install the packages listed in `jobs/final/header.py`, including the swiss-ai
-transformers fork `git+https://github.com/swiss-ai/transformers.git@3797303dda74844e3d1f8977ff5518bb91f818b4`
-(released transformers loads Apertus's vision tokenizer with random weights). Apertus is gated on Hugging Face:
-accept its terms and set `HF_TOKEN`.
+Tested on one L40S (48 GB; 27.6 GB peak with `FP8=1`, which needs an Ada or Hopper GPU; without it the model runs
+in bf16). Needs Python ≥ 3.11, [uv](https://docs.astral.sh/uv/) and 7-Zip (`7zz`). Apertus is gated on Hugging Face:
+accept its terms and set `HF_TOKEN`. The released transformers loads Apertus's vision tokenizer with random weights,
+so install the swiss-ai fork:
+
+```bash
+uv venv -p 3.12 && source .venv/bin/activate
+uv pip install --exclude-newer 2026-11-28T08:00:00Z "torch>=2.6" \
+    "transformers[torch,vision] @ git+https://github.com/swiss-ai/transformers.git@3797303dda74844e3d1f8977ff5518bb91f818b4" \
+    accelerate "peft>=0.15" "pandas>=2.1" pillow numpy huggingface_hub py7zr easyocr scikit-learn torchao
+```
 
 ```bash
 hf download swiss-ai/Apertus-v1.5-8B --revision 1519de0ae7f3d114879291810a58259966f64c99 --local-dir apertus8b

@@ -15,7 +15,7 @@
 ## 1. Summary
 
 aperture turns Apertus v1.5 8B into a classifier that scores all 41 classes in one forward pass and runs air-gapped
-on a single L40S: **0.907 macro-F1 on dev, #1 on the public leaderboard (next team 0.875), 9.5 images per second, ≈ $5.2
+on a single L40S: **0.907 macro-F1 on dev, 9.5 images per second, ≈ $5.2
 per 100,000 images.** SigLIP2 tokens replace Apertus's coarse image codes, a mirror-equivariant head builds left and
 right into the model, and a mirrored second pass runs only where Apertus is unsure. Apertus makes every decision, on
 open weights only.
@@ -141,7 +141,7 @@ other image keeps its first answer.
 
 - **Prior kept where it helps.** The equivariant head ignores which way a product is usually shot; the confidence gate
   keeps that prior for the 73% of dev images the first pass is sure of.
-- **Next steps:** distilling the 4-model ensemble (0.9115 dev) into the fast single model; product-context dropout
+- **Next steps:** a shadow run on Galaxus's live image stream next to the current model; continuous-batching serving for more images per second on the same GPU; distilling the 4-model ensemble (0.9115 dev) into the fast single model; product-context dropout
   in training, for listings with sparse metadata; Apertus 70B fine-tuning.
 
 ## 6. Reproducibility
@@ -185,8 +185,8 @@ file from the runs in Section 3; it holds dev predictions, so under the data rul
 
 ### 7.1 Kaggle
 
-- **Team:** aperture, #1 on the public leaderboard (best 0.9115; next team 0.8748; 28 Nov, 09:00).
-- **Selected submission:** adaptive second look, public (dev) **0.9074**; private (final): [TBD: Kaggle final (private) score].
+- **Team:** aperture.
+- **Selected submission:** adaptive second look, public (dev) **0.9074**; private (final) score from Kaggle.
 
 ### 7.2 Evaluation protocol
 
