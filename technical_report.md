@@ -140,7 +140,7 @@ confidence is below 0.7 (27% of dev images) and use the equivariant heads there;
 - **certification_seal is rare.** Synthetic overlays lift its OOF F1 from 0.529 to 0.643; it is still the weakest
   class.
 - **Not tested:** missing or poor product context; Apertus 70B fine-tuning; 3D renders.
-- **Peak memory** on the L40S: [TBD: inference peak memory].
+- **Peak memory** on the L40S: 27.6 GB (submitted configuration), well within its 48 GB.
 
 ## 6. Reproducibility
 
@@ -262,7 +262,7 @@ Cost per 100,000 images = 27.8 × GPU $/h ÷ img/s; L40S at $1.80/h.
 | Submitted (adaptive TTA), one L40S | **9.6 img/s**, ≈ $5.2 per 100k; final set (5,292 images) ≈ 9 min |
 | Fast option, one L40S | 12.1 img/s, ≈ $4.1 per 100k; 5,261 dev images: Apertus 335 s, image encoder 56 s, decode 44 s |
 | 3-model ensemble + TTA | ≈ 1.5 img/s on an L40S (2.7 on an H200), ≈ $30+ per 100k |
-| Peak memory | [TBD: inference peak memory] |
+| Peak memory | 27.6 GB on the L40S (submitted configuration) |
 | Training | One H200 on HF Jobs, 2.2 epochs; [TBD: training GPU hours] |
 
 **Speed engineering, L40S:** 2-view TTA + sequential OCR 2.9 img/s → single view + background OCR 4.1 → OCR in
