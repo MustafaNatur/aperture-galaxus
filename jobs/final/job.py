@@ -2019,6 +2019,7 @@ def predict_main(model_dir, csv, run, out, image_size=None, postproc=None):
         "models": len(runs),
         "forward_img_per_s": round(forward_rate, 2),
         "end_to_end_seconds_including_model_load": round(total),
+        "peak_gpu_memory_gb": round(torch.cuda.max_memory_allocated() / 2**30, 1),
     }))
 
 
