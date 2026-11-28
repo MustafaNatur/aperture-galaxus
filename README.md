@@ -7,6 +7,50 @@ https://www.kaggle.com/competitions/hackapertus-galaxus
 
 **Team: aperture** — Roman Zhuzhgov, Krishna Patidar, Mustafa Natur
 
+## aperture: we gave Apertus eyes
+
+Apertus v1.5 8B, fine-tuned into a classifier that scores all 41 classes in one forward pass. **0.907 macro-F1 on
+dev, 9.5 images/s on one L40S, ≈ $5.2 per 100,000 images, fully offline.** SigLIP2 tokens replace Apertus's coarse
+image codes, a mirror-equivariant head builds left and right into the model, and a mirrored second look runs only
+where Apertus is unsure. Apertus makes every decision.
+
+- **Technical report:** [technical_report.md](technical_report.md) · PDF: [aperture_Report.pdf](aperture_Report.pdf)
+- **Demo video:** https://youtu.be/ALDDU6oqiMo
+- **Weights:** [huggingface.co/mi11ion/aperture-galaxus-apertus](https://huggingface.co/mi11ion/aperture-galaxus-apertus),
+  folder `final-best-a`, revision `885e23cb5fdc9d2a860d566d2c22d60071e194fb`
+- **Code:** `src/` (training `train_lora.py`, inference `predict.py`, submission `submit.py`); `jobs/` bundles it into
+  self-contained Hugging Face Jobs scripts with pinned dependencies (`jobs/build.py`).
+
+### Setup and inference
+
+Needs a GPU with ≥ 32 GB (L40S or larger; `FP8=1` needs Ada or Hopper, otherwise bf16), Python 3.12 and
+[uv](https://docs.astral.sh/uv/). Install the packages listed in `jobs/final/header.py`, including the swiss-ai
+transformers fork `git+https://github.com/swiss-ai/transformers.git@3797303dda74844e3d1f8977ff5518bb91f818b4`
+(released transformers loads Apertus's vision tokenizer with random weights). Apertus is gated on Hugging Face:
+accept its terms and set `HF_TOKEN`.
+
+```bash
+hf download swiss-ai/Apertus-v1.5-8B --revision 1519de0ae7f3d114879291810a58259966f64c99 --local-dir apertus8b
+hf download mi11ion/aperture-galaxus-apertus --revision 885e23cb5fdc9d2a860d566d2c22d60071e194fb \
+    --include "final-best-a/*" --local-dir weights
+hf download google/siglip2-so400m-patch16-512 --revision main   # main = ceea1cba8130d8271436da4828633198c176a775
+export GALAXUS_DATA=/path/to/kaggle-data HF_HUB_OFFLINE=1 FP8=1
+7zz x $GALAXUS_DATA/final_encrypted.bin -o$GALAXUS_DATA/final      # passphrase from the hosts
+python src/predict.py --model-dir apertus8b --csv $GALAXUS_DATA/dev.csv --run weights/final-best-a --out out
+python src/predict.py --model-dir apertus8b --csv $GALAXUS_DATA/final/final.csv --run weights/final-best-a --out out
+python src/submit.py --dev out/dev.jsonl --final out/final.jsonl --out submission.csv
+```
+
+Training, data preparation and every flag of the submitted model: technical report, Section 6.
+
+### Template and AI tools
+
+Started from the Hack Apertus Galaxus template repository; all code in `src/`, `jobs/` and `kernels/` was written
+during the sprint. Coding assistants used during development: Claude Opus 5.5 (Anthropic, in Claude Code) and
+Gemini 4 Neon (Google). No closed model runs at runtime.
+
+---
+
 Template repository for [Hack Apertus](https://hackapertus.ch/) submissions.
 Every project keeps the same layout, so organizers and judges find the same
 things in the same place.
