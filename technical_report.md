@@ -164,7 +164,7 @@ other image keeps its first answer.
 hf download swiss-ai/Apertus-v1.5-8B --revision 1519de0ae7f3d114879291810a58259966f64c99 --local-dir apertus8b
 hf download mi11ion/aperture-galaxus-apertus --revision 885e23cb5fdc9d2a860d566d2c22d60071e194fb \
     --include "final-best-a/*" --local-dir weights
-hf download google/siglip2-so400m-patch16-512 --revision ceea1cba8130d8271436da4828633198c176a775
+hf download google/siglip2-so400m-patch16-512 --revision main   # main = ceea1cba8130d8271436da4828633198c176a775
 export GALAXUS_DATA=/path/to/kaggle-data HF_HUB_OFFLINE=1 FP8=1
 7zz x $GALAXUS_DATA/final_encrypted.bin -o$GALAXUS_DATA/final      # passphrase from the hosts
 python src/predict.py --model-dir apertus8b --csv $GALAXUS_DATA/dev.csv --run weights/final-best-a --out out
@@ -255,7 +255,7 @@ Error reductions below count errors as 1 − macro-F1.
      62% of the time (AUC 0.67); on lateral images, an image and its mirror got the same answer 51% of the time.
    - *Labels are consistent:* 8 of 8 mirror pairs in train are labelled as mirrors, and near-duplicates agree on
      perspective 94% of the time.
-   - *Fix (holdout perspective, run 9, same model, trained on mirrored copies):* mirror averaging 0.591 → 0.699, equivariant head 0.781 at epoch
+   - *Fix (holdout perspective, run 9, same model, trained on mirrored copies):* single view 0.591, mirror averaging 0.699, equivariant head 0.781 at epoch
      1 (−46% errors); after 3 epochs, 0.746 single view, 0.815 mirror averaging, 0.838 equivariant head. Out-of-fold, 0.806 → 0.828. A direction-aware Orient
      Anything stream reaches 0.856 (run 4B).
 4. **Pad, don't stretch.** Padding: +3.2 holdout points on the same readout (0.846 → 0.878), five dimensions up and
